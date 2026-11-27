@@ -10,7 +10,7 @@ mvmc（原 MultiD4RT）从同步多相机 RGB 序列重建随时间变化的三�
 
 ## 快速开始 · 魔搭默认权重 195500
 
-以下命令使用 Python 3.10 或更新版本。CUDA 推理需要本机的 PyTorch 能识别显卡，CPU 命令见[默认权重指南](docs/default-checkpoint.md)。 [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
+以下命令使用 Python 3.10 或更新版本。推理入口会自动选择 CUDA 或 CPU。需要指定 CUDA 版本时，在激活虚拟环境后安装对应的 PyTorch。 [PyTorch 安装说明](https://pytorch.org/get-started/locally/)
 
 ```bash
 git clone https://github.com/bestzbf/mvmc.git
@@ -20,13 +20,10 @@ source .venv/bin/activate
 python -m pip install 'modelscope>=1.35.1'
 python scripts/download_default_checkpoint.py
 python -m pip install -r weights/mvmc-default/runtime/requirements.txt
-PYTHONPATH=weights/mvmc-default/runtime python -m multicamera4rc.infer \
-  --manifest weights/mvmc-default/demo/observations.json \
-  --checkpoint weights/mvmc-default/mvmc_giant_step195500.pt \
-  --output outputs/default_demo --device cuda --amp --amp-dtype auto
+python scripts/run_default_inference.py
 ```
 
-下载脚本从魔搭获取并校验约 6.11 GB 的 195500 步权重及配套推理代码，同时生成两相机、两时刻的 RGB 样例。推理会生成 `outputs/default_demo/inference.json` 和 `outputs/default_demo/clip_000000.pt`。默认权重包含 TrajectoryRefiner，以上命令使用它的配套运行时。 [魔搭模型卡](https://modelscope.cn/models/binfengzou/MultiD4RT)
+下载脚本从魔搭获取并校验约 6.11 GB 的 195500 步权重及配套推理代码，同时生成两相机、两时刻的 RGB 样例。推理会生成 `outputs/default_demo/inference.json` 和 `outputs/default_demo/clip_000000.pt`。默认权重包含 TrajectoryRefiner，以上命令使用它的配套运行时。 [魔搭模型卡](https://modelscope.cn/models/binfengzou/MultiD4RT) · [自定义输入与设备](docs/default-checkpoint.md)
 
 ## 模型版本与 K/V 范围
 

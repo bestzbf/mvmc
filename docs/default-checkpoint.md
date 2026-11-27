@@ -16,24 +16,20 @@ python scripts/download_default_checkpoint.py
 python -m pip install -r weights/mvmc-default/runtime/requirements.txt
 ```
 
-使用 Python 3.10 或更新版本。下载脚本读取魔搭的默认配置，校验权重和源码的 SHA-256，解包到 `weights/mvmc-default/runtime/`，并生成两相机、两时刻的 RGB 样例。可用 `--output` 自定义下载目录，随后相应替换下文路径。
+使用 Python 3.10 或更新版本。下载脚本读取魔搭的默认配置，校验权重和源码的 SHA-256，解包到 `weights/mvmc-default/runtime/`，并生成两相机、两时刻的 RGB 样例。自定义下载目录时，用 `--output` 下载，再把同一路径传给推理入口的 `--release-dir`。
 
 ## CUDA 推理
 
 ```bash
-PYTHONPATH=weights/mvmc-default/runtime python -m multicamera4rc.infer \
-  --manifest weights/mvmc-default/demo/observations.json \
-  --checkpoint weights/mvmc-default/mvmc_giant_step195500.pt \
-  --output outputs/default_demo --device cuda --amp --amp-dtype auto
+python scripts/run_default_inference.py --device cuda
 ```
+
+CUDA 入口自动选择混合精度，并规避部分 PyTorch 与 cuDNN 组合无法生成注意力执行计划的问题。
 
 ## CPU 推理
 
 ```bash
-PYTHONPATH=weights/mvmc-default/runtime python -m multicamera4rc.infer \
-  --manifest weights/mvmc-default/demo/observations.json \
-  --checkpoint weights/mvmc-default/mvmc_giant_step195500.pt \
-  --output outputs/default_demo_cpu --device cpu
+python scripts/run_default_inference.py --device cpu --output outputs/default_demo_cpu
 ```
 
 推理目录会生成 `inference.json` 和 `clip_000000.pt`。CPU 推理加载完整 giant 权重，请预留足够的内存。用自己的图像时，准备同分辨率、共用帧号的 RGB 序列并替换 `--manifest`。保存的 K/V 与时间原点为 `target_time` 和 `clip_start`。 [RGB 清单格式](inference.md#图像与-manifest)
