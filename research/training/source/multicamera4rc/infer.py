@@ -88,10 +88,16 @@ def main(argv=None):
         parser.error("cpu-threads must be positive")
     if args.max_clips is not None and args.max_clips <= 0:
         parser.error("max-clips must be positive")
+    if args.image_size is not None and args.data_config:
+        parser.error("set image_size in the native data config to transform calibration and pixels together")
+    output = Path(args.output)
+    index_path = output / "inference.json"
+    if index_path.exists() or any(output.glob("clip_*.pt")):
+        parser.error(f"prediction directory already contains a run: {output}; choose a fresh --output")
     torch.set_num_threads(args.cpu_threads)
     device = torch.device(args.device)
     # Native checkpoints select their saved architecture; original 4RC uses giant.
-    checkpoint = read_checkpoint(args.checkpoint)
+    checkpoint = read_checkpoint(args.checkpoint, mmap=True)
     fallback = MultiCamera4RCConfig.tiny() if args.preset == "tiny" else MultiCamera4RCConfig()
     cfg = config_from_checkpoint(checkpoint, fallback=fallback)
     cfg = replace(cfg, gradient_checkpointing=False)
@@ -106,22 +112,23 @@ def main(argv=None):
     del checkpoint
     if args.data_config:
         from .datasets.mixture import create_dataset, collate_adapter_samples
-        if args.image_size is not None:
-            parser.error("set image_size in the native data config to transform calibration and pixels together")
         dataset = create_dataset(args.data_config)
         collate_fn = collate_adapter_samples
     else:
         dataset = MultiCameraManifestDataset(args.manifest, load_targets=False, image_size=args.image_size)
         collate_fn = collate_multicamera
-    output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    (output/"inference.json").write_text(json.dumps({
+    report = {
+        "stage": "running", "prediction_files": [],
         "checkpoint": str(Path(args.checkpoint).resolve()), "model_config": cfg.to_dict(),
         "amp": args.amp, "amp_dtype": str(dtype), "device": str(device),
         "manifest": str(dataset.path) if args.manifest else None,
         "explicit_image_resize_hw": args.image_size,
         "source_selection": "CLI override, then per-clip source_obs_idx, then all observations",
-    }, indent=2)+"\n")
+    }
+    with index_path.open("x") as index:
+        json.dump(report, index, indent=2)
+        index.write("\n")
     with torch.inference_mode():
         count = min(len(dataset), args.max_clips) if args.max_clips is not None else len(dataset)
         for index in range(count):
@@ -135,10 +142,12 @@ def main(argv=None):
                     sources = dataset.records[index].get('source_obs_idx')
                 observations = _manifest_observations(dataset,index,sample,output,resized=args.image_size is not None)
             build_metadata(batch['camera_id'],batch['time_idx'],query,sources,batch['observation_valid'])
+            canvas = batch.get("principal_canvas")
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=args.amp):
                 prediction = model(batch["images"].to(device), batch["camera_id"].to(device),
                                    batch["time_idx"].to(device), query, sources,
                                    observation_valid=batch["observation_valid"].to(device),
+                                   principal_canvas=canvas.to(device) if canvas is not None else None,
                                    return_visibility=not args.no_visibility)
             # Fixed numeric file names do not interpret user clip IDs as paths.
             path = output/f"clip_{index:06d}.pt"
@@ -146,9 +155,16 @@ def main(argv=None):
             payload["clip_id"] = batch["clip_id"][0]
             if observations is not None:
                 payload['observation_metadata'] = observations
-            torch.save(payload, path)
+            temporary = path.with_suffix(".pt.tmp")
+            torch.save(payload, temporary)
+            temporary.replace(path)
+            report["prediction_files"].append(path.name)
             print(json.dumps({"clip": payload["clip_id"], "output": str(path),
                               "trajectory": list(prediction["trajectory"].shape)}))
+    report["stage"] = "complete"
+    temporary = index_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(report, indent=2) + "\n")
+    temporary.replace(index_path)
     return output
 
 

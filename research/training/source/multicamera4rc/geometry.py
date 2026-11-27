@@ -10,6 +10,18 @@ from torch import Tensor, nn
 from .vendor.heads.cam_dec import CameraDec
 
 
+def resize_intrinsics(K: Tensor, source_hw, target_hw) -> Tensor:
+    """Map pinhole intrinsics between array-index pixel grids."""
+    if source_hw == target_hw:
+        return K
+    source_h, source_w = source_hw
+    target_h, target_w = target_hw
+    ratio = K.new_tensor((target_w / source_w, target_h / source_h, 1))
+    result = K * ratio[:, None]
+    result[..., :2, 2] += (ratio[:2] - 1) / 2
+    return result
+
+
 class ExtendedCameraDec(CameraDec):
     """Append principal-point offsets without renaming pretrained pose9 weights.
 

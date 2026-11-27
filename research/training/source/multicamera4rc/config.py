@@ -38,6 +38,15 @@ class MultiCamera4RCConfig:
     refinement_temporal: bool = True
     refinement_matching: bool = True
     refinement_max_update: float = 0.05
+    # Optional Tier 2 zero-initialized residual upgrades (legacy defaults omit keys).
+    refinement_version: str = "v1"
+    refinement_stride: int = 4
+    refinement_chunk_size: int | None = None
+    depth_refiner: str = "none"
+    depth_refiner_dim: int = 64
+    depth_refiner_iterations: int = 3
+    motion_spatial_adaln: bool = False
+    visibility_edge_aware: bool = False
     # Explicit, checkpoint-persistent late-stage ablations. Legacy defaults agree.
     ablation: str = "none"
 
@@ -45,6 +54,23 @@ class MultiCamera4RCConfig:
         import math
         if self.ablation not in ('none', 'no_camera_relation', 'no_relative_time', 'no_refiner'):
             raise ValueError('unknown ablation')
+        if self.refinement_version not in ("v1", "v2"):
+            raise ValueError("refinement_version must be 'v1' or 'v2'")
+        if isinstance(self.refinement_stride, bool) or self.refinement_stride not in (2, 4):
+            raise ValueError("refinement_stride must be 2 or 4")
+        if self.refinement_chunk_size is not None and (
+                isinstance(self.refinement_chunk_size, bool)
+                or not isinstance(self.refinement_chunk_size, int)
+                or self.refinement_chunk_size <= 0):
+            raise ValueError("refinement_chunk_size must be a positive integer or None")
+        if self.depth_refiner not in ("none", "bilateral"):
+            raise ValueError("depth_refiner must be 'none' or 'bilateral'")
+        if isinstance(self.depth_refiner_dim, bool) or not isinstance(self.depth_refiner_dim, int) or self.depth_refiner_dim < 8 or self.depth_refiner_dim % 2:
+            raise ValueError("depth_refiner_dim must be an even integer >= 8")
+        if isinstance(self.depth_refiner_iterations, bool) or not isinstance(self.depth_refiner_iterations, int) or not 1 <= self.depth_refiner_iterations <= 6:
+            raise ValueError("depth_refiner_iterations must be in 1..6")
+        if not isinstance(self.motion_spatial_adaln, bool) or not isinstance(self.visibility_edge_aware, bool):
+            raise ValueError("motion_spatial_adaln and visibility_edge_aware must be booleans")
         if self.decoder_kv_cache_limit_mb <= 0:
             raise ValueError('decoder KV cache budget must be positive')
         if (self.refinement_dim < 0 or self.refinement_heads < 1
@@ -111,4 +137,19 @@ class MultiCamera4RCConfig:
         return cls(**values)
 
     def to_dict(self):
-        return asdict(self)
+        values = asdict(self)
+        # Preserve exact legacy dict keys when Tier 2 extensions remain at legacy defaults.
+        if self.refinement_version == "v1":
+            values.pop("refinement_version", None)
+            values.pop("refinement_stride", None)
+            if self.refinement_chunk_size is None:
+                values.pop("refinement_chunk_size", None)
+        if self.depth_refiner == "none":
+            values.pop("depth_refiner", None)
+            values.pop("depth_refiner_dim", None)
+            values.pop("depth_refiner_iterations", None)
+        if not self.motion_spatial_adaln:
+            values.pop("motion_spatial_adaln", None)
+        if not self.visibility_edge_aware:
+            values.pop("visibility_edge_aware", None)
+        return values

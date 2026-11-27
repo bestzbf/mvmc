@@ -7,6 +7,7 @@ import math
 import os
 from bisect import bisect_right
 from collections.abc import Mapping
+from hashlib import sha256
 from itertools import chain
 from pathlib import Path
 import random
@@ -32,17 +33,18 @@ def _positive_integer(value, name):
     return value
 
 
-def read_data_config(path):
+def read_data_config(path, *, with_fingerprint=False):
     """Read JSON or safe YAML; dataset roots are relative to this config."""
-    path = Path(path).resolve()
+    path = Path(path).expanduser().resolve()
+    raw = path.read_bytes()
     if path.suffix.lower() == ".json":
-        config = json.loads(path.read_text())
+        config = json.loads(raw)
     else:
         try:
             import yaml
         except ImportError as error:
             raise ImportError("YAML data configs require pip install -e '.[data]'") from error
-        config = yaml.safe_load(path.read_text())
+        config = yaml.safe_load(raw)
     if not isinstance(config, dict):
         raise ValueError("data config must be a mapping")
     config = dict(config)
@@ -52,27 +54,30 @@ def read_data_config(path):
     unknown = set(config)-allowed
     if unknown:
         raise ValueError(f"unknown data config fields: {sorted(unknown)}")
+    def resolve(value):
+        return str((path.parent / Path(str(value)).expanduser()).resolve())
+
     if config.get("invalid_log"):
-        config["invalid_log"] = str((path.parent/str(config["invalid_log"])).resolve())
+        config["invalid_log"] = resolve(config["invalid_log"])
     sources = config.get("sources")
     if not isinstance(sources, list) or not sources:
         raise ValueError("data config requires a nonempty sources list")
     resolved = []
     for source in sources:
-        if not isinstance(source, dict) or not source.get("root"):
+        if not isinstance(source, dict) or not source.get("adapter") or not source.get("root"):
             raise ValueError("each data source requires adapter and root")
         source = dict(source)
-        source["root"] = str((path.parent/str(source["root"])).resolve())
+        source["root"] = resolve(source["root"])
         if source.get("manifest"):
-            source["manifest"] = str((path.parent/str(source["manifest"])).resolve())
+            source["manifest"] = resolve(source["manifest"])
         options = dict(source.get("options", {}))
         for key in ("cache_dir", "validation_stamp_dir", "precompute_root", "fast_root", "camera_metadata", "split_metadata", "metadata_root", "depth_validity_mask_root", "eligibility_manifest"):
             if options.get(key) is not None:
-                options[key] = str((path.parent/str(options[key])).resolve())
+                options[key] = resolve(options[key])
         source["options"] = options
         resolved.append(source)
     config["sources"] = resolved
-    return config
+    return (config, sha256(raw).hexdigest()) if with_fingerprint else config
 
 
 class MultiCameraAdapterDataset(Dataset):
@@ -355,6 +360,7 @@ class MultiCameraAdapterDataset(Dataset):
                                      camera_choices=counts, layouts=layouts,
                                      minimum_times=minimum_layout_times))
             self.weights.append(weight)
+            coverage_start = len(self.coverage_entries)
             for sequence, length in pool:
                 T = min(minimum_layout_times, length) if name not in _NATIVE_MULTICAMERA else minimum_layout_times
                 windows = (math.ceil((length-1)/(T-1)) if T > 1 and kind in ("replica_flow", "vkitti_scene_flow")
@@ -362,6 +368,8 @@ class MultiCameraAdapterDataset(Dataset):
                 self.coverage_size += windows
                 self.coverage_ends.append(self.coverage_size)
                 self.coverage_entries.append((len(self.sources)-1, sequence, length, T))
+            if sampling == "balanced_coverage":
+                self.sources[-1]["coverage_range"] = range(coverage_start, len(self.coverage_entries))
         if sampling == "coverage":
             self.epoch_size = max(self.epoch_size, self.coverage_size)
         if sampling == "balanced_coverage":
@@ -373,15 +381,13 @@ class MultiCameraAdapterDataset(Dataset):
                 total += self.quotas[si]
                 self.quota_ends.append(total)
                 entries, ends, size = [], [], 0
-                for entry in self.coverage_entries:
-                    if entry[0] == si:
-                        # Recompute per-source counts rather than indexing the
-                        # global coverage partition, which contains other pools.
-                        _, sequence, length, T = entry
-                        windows = math.ceil((length-1)/(T-1)) if T > 1 and source["dense_kind"] in ("replica_flow", "vkitti_scene_flow") else math.ceil(length/T)
-                        size += windows
-                        entries.append((sequence, length, T))
-                        ends.append(size)
+                # Each source's windows occupy a contiguous part of the global index.
+                for index in source.pop("coverage_range"):
+                    _, sequence, length, T = self.coverage_entries[index]
+                    preceding = self.coverage_ends[index-1] if index else 0
+                    size += self.coverage_ends[index] - preceding
+                    entries.append((sequence, length, T))
+                    ends.append(size)
                 source.update(coverage_entries=entries, coverage_ends=ends, coverage_size=size,
                               coverage_permutation=coverage_permutation(size, self.seed + si * 100003))
 
@@ -667,6 +673,8 @@ def collate_adapter_samples(batch):
     cameras = max(x["camera_id"][x["observation_valid"]].unique().numel() for x in batch)
     output = {"clip_id": [x["clip_id"] for x in batch],
               "dataset_name": [x.get("dataset_name", "unknown") for x in batch]}
+    if any("effective_supervision" in x for x in batch):
+        output["effective_supervision"] = [x.get("effective_supervision") for x in batch]
     if all('sample_index' in x for x in batch):
         output['sample_index'] = [x['sample_index'] for x in batch]
     if any("augmentation" in x for x in batch):

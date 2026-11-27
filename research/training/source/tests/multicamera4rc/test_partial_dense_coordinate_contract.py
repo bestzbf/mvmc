@@ -1,10 +1,12 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from multicamera4rc.datasets import partial_dense
 from multicamera4rc.datasets.bridge import prepare_clip
+from multicamera4rc.datasets.mixture import collate_adapter_samples
 
 
 def test_world_pair_delta_is_rotated_into_reference_camera_gauge(monkeypatch):
@@ -72,4 +74,39 @@ def test_world_pair_delta_is_rotated_into_reference_camera_gauge(monkeypatch):
         torch.tensor([0.0, 2.0, 5.0]),
         atol=1e-5,
     )
+
+
+@pytest.mark.parametrize("label", ["missing", "masked", "valid"])
+def test_right_replica_routes_only_usable_pairs_to_motion(monkeypatch, label):
+    side = 28
+    image = np.zeros((side, side, 3), dtype=np.uint8)
+    depth = np.ones((side, side), dtype=np.float32)
+    k = np.array([[50., 0., 14.], [0., 50., 14.], [0., 0., 1.]], dtype=np.float32)
+    # Use a labeled, static point to distinguish validity from motion magnitude.
+    mask = np.zeros_like(depth, dtype=bool)
+    mask[7, 9] = label != "missing"
+    if label == "masked":
+        depth[7, 9] = 0.
+    vec = np.zeros((side, side, 3), dtype=np.float32)
+    monkeypatch.setattr(partial_dense, "replica_pairs",
+                        lambda clip: [[(1, vec, mask), None], [None, None]])
+    clip = SimpleNamespace(
+        images=[image, image], depths=[depth, depth],
+        intrinsics=np.stack([k, k]), extrinsics=np.stack([np.eye(4), np.eye(4)]),
+        metadata={"camera_name": "right", "frame_indices": [0, 1]},
+    )
+    sample = prepare_clip(clip, num_queries=0, image_mode="native")
+    partial_dense.attach_partial_dense_recipe(clip, sample, kind="replica_flow", image_mode="native")
+    batch = collate_adapter_samples([sample])
+    motion = label == "valid"
+    assert batch["effective_supervision"] == ["replica_flow" if motion else "geometry"]
+    target = partial_dense.materialize_partial_dense_targets(batch, torch.tensor([[0]]))
+    assert target["depth_valid"].any() and target["ray_valid"].any()
+    assert target["trajectory_valid"][0, 0, 0].any()
+    assert bool(target["displacement_valid"][0, 0, 1, 7, 9]) == motion
+    assert not target["displacement"].any()
+    if not motion:
+        assert not target["displacement_valid"].any()
+        assert not target["trajectory_valid"][0, 0, 1].any()
+        assert (batch["targets"]["dense_pair_time"] == -1).all()
 

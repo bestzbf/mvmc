@@ -162,8 +162,10 @@ from .cross_camera import CROSS_CAMERA_METRICS
 from .query_pair import QUERY_PAIR_METRICS
 from .joint_geometry import JOINT_GEOMETRY_METRICS
 from .depth_objectives import DEPTH_OBJECTIVE_METRICS
+from .point_gradient import POINT_GRADIENT_METRICS
 from .reprojection import REPROJECTION_METRICS
 from .auxiliary_motion import AUXILIARY_MOTION_METRICS
+from .patch_matching import PATCH_MATCHING_METRICS
 
 
 _METRICS = ("loss", "depth", "camera", "ray", "trajectory", "displacement",
@@ -186,7 +188,9 @@ _METRICS = ("loss", "depth", "camera", "ray", "trajectory", "displacement",
             "camera_translation", "camera_rotation", "camera_fov", "camera_principal",
             "excluded_background_pixels", "excluded_background_fraction",
             "camera_log_focal", "camera_principal_normalized", "camera_log_focal_ratio",
-            "refinement_update", "refinement_match_fraction") + INTRINSICS_METRICS + CROSS_CAMERA_METRICS + QUERY_PAIR_METRICS + JOINT_GEOMETRY_METRICS + DEPTH_OBJECTIVE_METRICS + REPROJECTION_METRICS + AUXILIARY_MOTION_METRICS
+            "refinement_update", "refinement_match_fraction",
+            "depth_edge_band", "depth_edge_band_pixels", "coarse_depth_loss",
+            "coarse_trajectory_loss", "refinement_iteration_loss") + INTRINSICS_METRICS + CROSS_CAMERA_METRICS + QUERY_PAIR_METRICS + JOINT_GEOMETRY_METRICS + DEPTH_OBJECTIVE_METRICS + POINT_GRADIENT_METRICS + REPROJECTION_METRICS + AUXILIARY_MOTION_METRICS + PATCH_MATCHING_METRICS
 
 
 def present_metric_average(name):
@@ -195,6 +199,8 @@ def present_metric_average(name):
              and name not in ('depth_objective_relative', 'depth_objective_log_bias', 'depth_objective_temporal_scale')
              and not name.endswith(('_pixels', '_observations', '_pairs')))
             or name.startswith(("intrinsics_", "refinement_")) or "_epe_" in name or "confidence_" in name
+            or name in ("point_gradient", "depth_edge_band", "coarse_depth_loss",
+                        "coarse_trajectory_loss", "patch_matching_loss", "patch_matching_center_error_px")
             or (name.startswith('joint_') and not name.endswith(('_pixels', '_pairs', '_point_times')))
             or (name.startswith('cross_camera_3d') and name.endswith('_delta_px'))
             or (name.startswith('cross_camera_3d') and name.endswith('_epe'))
@@ -207,9 +213,12 @@ def present_metric_average(name):
 def average_microbatch_metrics(rows):
     """Match DDP's per-example loss and available-label diagnostic reduction."""
     keys = set().union(*(row.keys() for row in rows))
-    return {key: sum(row[key] for row in rows if key in row)/(
-                sum(key in row for row in rows) if present_metric_average(key) else len(rows))
-            for key in sorted(keys)}
+    averages = {}
+    for key in sorted(keys):
+        values = [row[key] for row in rows if key in row]
+        count = len(values) if present_metric_average(key) else len(rows)
+        averages[key] = None if None in values else sum(values) / count
+    return averages
 
 
 def aggregate_metrics(context, metrics):

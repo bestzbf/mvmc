@@ -16,19 +16,28 @@ class VisibilityHead(nn.Module):
     """
 
     def __init__(self, motion_feature_dim: int = 128, patch_feature_dim: int = 1536,
-                 hidden_dim: int = 128, query_chunk_size: int | None = 4096):
+                 hidden_dim: int = 128, query_chunk_size: int | None = 4096,
+                 edge_aware: bool = False):
         super().__init__()
         if min(motion_feature_dim, patch_feature_dim, hidden_dim) <= 0 or (query_chunk_size is not None and query_chunk_size <= 0):
             raise ValueError("feature dimensions and query_chunk_size must be positive")
         self.motion_feature_dim = motion_feature_dim
         self.patch_feature_dim = patch_feature_dim
         self.query_chunk_size = query_chunk_size
+        self.edge_aware = bool(edge_aware)
         self.source_projection = (nn.Identity() if motion_feature_dim == 128
                                   else nn.Linear(motion_feature_dim, 128))
         self.target_projection = nn.Linear(patch_feature_dim, 128)
         self.classifier = nn.Sequential(nn.Linear(260, hidden_dim), nn.ReLU(),
                                         nn.Linear(hidden_dim, 64), nn.ReLU(),
                                         nn.Linear(64, 1))
+        if self.edge_aware:
+            # Zero-initialized side branch preserves exact legacy classifier shapes/outputs at step 0.
+            self.edge_cue_proj = nn.Linear(4, hidden_dim)
+            nn.init.zeros_(self.edge_cue_proj.weight)
+            nn.init.zeros_(self.edge_cue_proj.bias)
+        else:
+            self.edge_cue_proj = None
 
     def prepare_targets(self, target_features, patch_grid):
         hp, wp = patch_grid
@@ -41,7 +50,8 @@ class VisibilityHead(nn.Module):
     def forward(self, trajectory: Tensor, motion_features: Tensor,
                 target_features: Tensor, target_depth: Tensor,
                 target_depth_conf: Tensor, target_K: Tensor, target_c2w: Tensor,
-                target_valid: Tensor, patch_grid: tuple[int, int], prepared_targets=None) -> dict[str, Tensor]:
+                target_valid: Tensor, patch_grid: tuple[int, int], prepared_targets=None,
+                target_edge: Tensor | None = None, target_jump: Tensor | None = None) -> dict[str, Tensor]:
         if trajectory.ndim != 5 or trajectory.shape[-1] != 3:
             raise ValueError("trajectory must be [B, U, H, W, 3]")
         batch, queries, height, width, _ = trajectory.shape
@@ -63,6 +73,18 @@ class VisibilityHead(nn.Module):
         if queries == 0 or cameras == 0:
             raise ValueError("visibility requires at least one query and target camera")
 
+        if self.edge_cue_proj is not None and (target_edge is None or target_jump is None):
+            from .edges import compute_depth_normal_edge
+            from .geometry import unproject_depth
+            with torch.no_grad():
+                bu = batch * queries
+                bp_tmp = unproject_depth(
+                    target_depth.detach().reshape(bu, cameras, height, width),
+                    target_K.detach().reshape(bu, cameras, 3, 3),
+                    target_c2w.detach().reshape(bu, cameras, 4, 4),
+                ).reshape(batch, queries, cameras, height, width, 3)
+                target_edge, target_jump = compute_depth_normal_edge(bp_tmp, target_c2w, target_depth)
+
         pixels = height * width
         chunk_size = pixels if self.query_chunk_size is None else self.query_chunk_size
         all_logits, all_valid = [], []
@@ -81,6 +103,17 @@ class VisibilityHead(nn.Module):
                         target = prepared_targets[b, u, c][None]
                     image_depth = target_depth[b, u, c].detach().float()[None, None]
                     image_conf = target_depth_conf[b, u, c].detach().float()[None, None]
+                    image_edge = None
+                    image_jump = None
+                    image_zmin = None
+                    image_zmax = None
+                    if self.edge_cue_proj is not None:
+                        image_edge = target_edge[b, u, c].detach().bool()[None]
+                        image_jump = target_jump[b, u, c].detach().float()[None, None]
+                        d_valid = torch.isfinite(image_depth) & (image_depth > 1e-6)
+                        neg_inf = torch.tensor(-torch.inf, device=image_depth.device, dtype=image_depth.dtype)
+                        image_zmax = F.max_pool2d(torch.where(d_valid, image_depth, neg_inf), 3, 1, 1).nan_to_num(0.0)
+                        image_zmin = (-F.max_pool2d(torch.where(d_valid, -image_depth, neg_inf), 3, 1, 1)).nan_to_num(0.0)
                     chunks_logits, chunks_valid = [], []
                     for start in range(0, pixels, chunk_size):
                         stop = min(start + chunk_size, pixels)
@@ -116,12 +149,36 @@ class VisibilityHead(nn.Module):
                                                        neginf=0.0).clamp(1e-6, 1e6).log()
                             cues = torch.cat((grid.reshape(-1, 2), residual[:, None],
                                               log_conf[:, None]), dim=-1)
+                            edge_cues = None
+                            if self.edge_cue_proj is not None:
+                                from .edges import sample_edge_4corner
+                                _, e_prob = sample_edge_4corner(image_edge, grid.transpose(1, 2))
+                                e_prob = e_prob.reshape(-1)
+                                s_jump = F.grid_sample(image_jump, grid, align_corners=False,
+                                                       mode="bilinear", padding_mode="zeros").reshape(-1)
+                                s_zmin = F.grid_sample(image_zmin, grid, align_corners=False,
+                                                       mode="bilinear", padding_mode="zeros").reshape(-1)
+                                s_zmax = F.grid_sample(image_zmax, grid, align_corners=False,
+                                                       mode="bilinear", padding_mode="zeros").reshape(-1)
+                                r_min = torch.where(s_zmin > 1e-6, (z - s_zmin) / s_zmin.clamp_min(1e-6), torch.zeros_like(z)).nan_to_num(0.0).clamp(-10, 10)
+                                r_max = torch.where(s_zmax > 1e-6, (z - s_zmax) / s_zmax.clamp_min(1e-6), torch.zeros_like(z)).nan_to_num(0.0).clamp(-10, 10)
+                                edge_cues = torch.stack((
+                                    e_prob,
+                                    torch.log1p(s_jump.clamp(0.0, 10.0)),
+                                    r_min,
+                                    r_max,
+                                ), dim=-1)
                         sampled = F.grid_sample(target, grid.to(target.dtype), align_corners=False,
                                                 mode="bilinear", padding_mode="zeros")
                         sampled = sampled.reshape(128, -1).transpose(0, 1)
                         source_feature = self.source_projection(source[:, start:stop].transpose(0, 1))
                         combined = torch.cat((source_feature, sampled, cues.to(source_feature.dtype)), -1)
-                        chunks_logits.append(self.classifier(combined).squeeze(-1))
+                        if self.edge_cue_proj is not None:
+                            h1 = self.classifier[0](combined) + self.edge_cue_proj(edge_cues.to(combined.dtype))
+                            logits_chunk = self.classifier[2:](self.classifier[1](h1)).squeeze(-1)
+                        else:
+                            logits_chunk = self.classifier(combined).squeeze(-1)
+                        chunks_logits.append(logits_chunk)
                         chunks_valid.append(valid)
                     camera_logits.append(chunks_logits[0] if len(chunks_logits) == 1 else torch.cat(chunks_logits))
                     camera_valid.append(chunks_valid[0] if len(chunks_valid) == 1 else torch.cat(chunks_valid))

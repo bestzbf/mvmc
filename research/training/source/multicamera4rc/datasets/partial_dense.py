@@ -177,9 +177,10 @@ def attach_partial_dense_recipe(clip, sample, *, kind, image_mode, adapter=None)
     delta = torch.zeros(S, 2, H, W, 3)
     valid = torch.zeros(S, 2, H, W, dtype=torch.bool)
     times = torch.full((S, 2), -1, dtype=torch.long)
+    metadata = getattr(clip, "metadata", None) or {}
+    replica_right = kind == "replica_flow" and metadata.get("camera_name") == "right"
     if kind not in ("geometry", "geometry_tracks", "pointodyssey_tracks"):
         pairs = replica_pairs(clip) if kind == "replica_flow" else vkitti_pairs(clip, adapter)
-        metadata = getattr(clip, "metadata", None) or {}
         valid_slot = metadata.get("valid_slot")
         ref_slot = int(np.flatnonzero(np.asarray(valid_slot, dtype=bool))[0]) if valid_slot is not None else 0
         E = np.asarray(clip.extrinsics[ref_slot], np.float64)
@@ -193,6 +194,8 @@ def attach_partial_dense_recipe(clip, sample, *, kind, image_mode, adapter=None)
                 if pair is None:
                     continue
                 t, dv, mask = pair
+                if replica_right and not mask.any():
+                    continue
                 content = _content_size(*mask.shape, (H, W), image_mode)
                 dv = np.where(mask[..., None], dv @ E[:3, :3].T, 0).astype(np.float32)
                 xyz = torch.from_numpy(dv).permute(2, 0, 1)[None]
@@ -201,9 +204,18 @@ def attach_partial_dense_recipe(clip, sample, *, kind, image_mode, adapter=None)
                     xyz = F.interpolate(xyz, size=content, mode="nearest-exact")
                     m = F.interpolate(m, size=content, mode="nearest-exact")
                 ch, cw = content
+                mask = m[0, 0].bool()
+                if replica_right:
+                    # Match the calibrated source support used by the trainer.
+                    # Zero displacement at a labeled pixel is still a label.
+                    mask &= target["depth_valid"][s, :ch, :cw] & target["camera_valid"][s]
+                    if not mask.any():
+                        continue
                 delta[s, d, :ch, :cw] = xyz[0].permute(1, 2, 0)
-                valid[s, d, :ch, :cw] = m[0, 0].bool()
+                valid[s, d, :ch, :cw] = mask
                 times[s, d] = sample["time_idx"][t]
+    if replica_right:
+        sample["effective_supervision"] = "replica_flow" if valid.any() else "geometry"
     target.update(dense_pair_delta=delta, dense_pair_valid=valid, dense_pair_time=times)
     sample["targets"] = target
 
@@ -234,20 +246,21 @@ def materialize_partial_dense_targets(batch, source_indices, *, normalize_scene=
     trajectory_valid = identity[..., None, None] & source_valid[:, :, None]
     displacement = torch.zeros(b, q, T, h, w, 3, device=depth.device)
     motion_valid = torch.zeros_like(trajectory_valid)
-    pair_delta = gather_observations(recipe["dense_pair_delta"], source_indices)/scale[:, None, None, None, None, None]
     pair_valid = gather_observations(recipe["dense_pair_valid"], source_indices) & source_valid[:, :, None]
-    pair_time = gather_observations(recipe["dense_pair_time"], source_indices)
     # Identity is valid base-point geometry, not a negative motion label.
     # Retain identity in displacement_valid only for sources with actual pair
     # labels so the finite-difference velocity loss can use the adjacent pair.
-    known_source = pair_valid.any(dim=(2, 3, 4))
-    motion_valid |= trajectory_valid & known_source[..., None, None, None]
-    for direction in range(2):
-        match = pair_time[:, :, direction, None] == timeline[:, None]
-        mask = match[..., None, None] & pair_valid[:, :, direction, None]
-        displacement = torch.where(mask[..., None], pair_delta[:, :, direction, None], displacement)
-        motion_valid |= mask
-        trajectory_valid |= mask
+    if pair_valid.any():
+        pair_delta = gather_observations(recipe["dense_pair_delta"], source_indices)/scale[:, None, None, None, None, None]
+        pair_time = gather_observations(recipe["dense_pair_time"], source_indices)
+        known_source = pair_valid.any(dim=(2, 3, 4))
+        motion_valid |= trajectory_valid & known_source[..., None, None, None]
+        for direction in range(2):
+            match = pair_time[:, :, direction, None] == timeline[:, None]
+            mask = match[..., None, None] & pair_valid[:, :, direction, None]
+            displacement = torch.where(mask[..., None], pair_delta[:, :, direction, None], displacement)
+            motion_valid |= mask
+            trajectory_valid |= mask
     xyz = torch.where(trajectory_valid[..., None], source_base[:, :, None]+displacement, 0)
     origin = camera[..., :3, 3][:, :, None, None].expand(*depth.shape, 3)
     direction = unproject_depth(torch.ones_like(depth), K, camera)-origin

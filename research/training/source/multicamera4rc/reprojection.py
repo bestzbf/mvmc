@@ -164,14 +164,6 @@ def reprojection_losses(pred, target, options):
     camera_known = observed & target.get('camera_valid', observed).bool()
     camera_known &= target.get('camera_translation_valid', observed).bool()
 
-    def _scale_pred_K(pk):
-        if (height, width) == (pred_h, pred_w):
-            return pk
-        ratio = pk.new_tensor((width / pred_w, height / pred_h, 1.0))
-        scaled = (pk * ratio[:, None]).clone()
-        scaled[:2, 2] += (ratio[:2] - 1.0) / 2.0
-        return scaled
-
     def add_view(estimate, truth, valid, bi, si, visible=None, visibility_known=None, *, sparse=False):
         if not sparse and estimate.shape[-3:-1] != truth.shape[-3:-1]:
             from .losses import _resize_vector
@@ -205,7 +197,9 @@ def reprojection_losses(pred, target, options):
                 ids, uv, gz = ids[selected], uv[selected], gz[selected]
         if not len(ids):
             return
-        pe, pk = pred['c2w'][bi, si].float(), _scale_pred_K(pred['K'][bi, si].float())
+        from .geometry import resize_intrinsics
+        pe = pred['c2w'][bi, si].float()
+        pk = resize_intrinsics(pred['K'][bi, si].float(), (pred_h, pred_w), (height, width))
         points = estimate[ids]
         if not all(torch.isfinite(x).all() for x in (points, pe, pk)):
             raise FloatingPointError('nonfinite prediction on admitted reprojection GT')

@@ -1,6 +1,7 @@
 """Explicit multi-camera manifest I/O, independent of the existing D4RT loader."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,9 @@ class MultiCameraManifestDataset(Dataset):
     """
     def __init__(self, manifest, load_targets=True, image_size=None):
         self.path = Path(manifest).resolve()
-        text = self.path.read_text()
+        raw = self.path.read_bytes()
+        self.manifest_sha256 = sha256(raw).hexdigest()
+        text = raw.decode("utf-8")
         if self.path.suffix == ".jsonl":
             self.records = [json.loads(line) for line in text.splitlines() if line.strip()]
         else:

@@ -44,4 +44,4 @@ python -m multicamera4rc export \
 
 `--source-obs` 指观察列表下标，`--query-times` 指时间标签。未显式传源时优先使用清单中的每片段源选择；准备工具默认选每台相机最早的一张有效图。默认沿用 checkpoint 的 decoder K/V 和时间原点。显式覆盖它们会改变计算，需把结果作为独立实验。
 
-预测目录中的 `inference.json` 记录有效配置，`clip_000000.pt` 等保存每段的预测。PLY 导出使用原图区域，默认保留有效点；如果只是预览，可设 `--max-points 200000` 限制每时刻点数。研究推理的 `--data-config` 是可选的数据适配器入口，与 `--manifest` 互斥；做 RGB-only 评估时使用协议要求的冻结 manifest。
+预测目录中的 `inference.json` 记录有效配置和完整的预测文件清单。`clip_000000.pt` 等文件保存每段的预测。推理完成后运行 PLY 导出，导出使用原图区域并默认保留有效点。预览时可设 `--max-points 200000` 限制每时刻点数。每次重新推理选择一个新输出目录。研究推理可通过 `--data-config` 使用数据适配器，也可通过 `--manifest` 使用准备好的 RGB 清单。正式 RGB-only 评分采用冻结 manifest。

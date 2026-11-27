@@ -20,6 +20,7 @@ dependencies = [
 test = ["pytest>=8", "h5py>=3.10", "PyYAML>=6"]
 weights = ["safetensors>=0.4", "huggingface-hub>=0.25"]
 data = ["h5py>=3.10", "opencv-python-headless>=4.9", "PyYAML>=6", "lz4>=4.3", "safetensors>=0.4", "OpenEXR>=3.3"]
+aria = ["projectaria-tools"]
 
 [project.scripts]
 multicamera4rc = "multicamera4rc.__main__:main"

@@ -30,6 +30,7 @@ class MultiViewMotionDecoder(MotionDecoder):
         num_heads: int = 16,
         attention_chunk_size: int | None = 128,
         checkpoint: bool = True,
+        spatial_adaln: bool = False,
     ) -> None:
         if embed_dim % num_heads or (embed_dim // num_heads) % 4:
             raise ValueError("2D RoPE requires embed_dim/num_heads divisible by four")
@@ -49,6 +50,20 @@ class MultiViewMotionDecoder(MotionDecoder):
         self.attention_chunk_size = attention_chunk_size
         self.use_checkpointing = checkpoint
         self.camera_bias = nn.Parameter(torch.zeros(depth, num_heads))
+        self.spatial_adaln = bool(spatial_adaln)
+        if self.spatial_adaln:
+            hidden = max(64, embed_dim // 4)
+            # Zero-initialized per-round spatial (scale, shift) modulation from detached geometry.
+            self.spatial_geom_encoder = nn.Sequential(
+                nn.LayerNorm(7),
+                nn.Linear(7, hidden),
+                nn.GELU(),
+                nn.Linear(hidden, 2 * depth * embed_dim),
+            )
+            nn.init.zeros_(self.spatial_geom_encoder[-1].weight)
+            nn.init.zeros_(self.spatial_geom_encoder[-1].bias)
+        else:
+            self.spatial_geom_encoder = None
 
     def prepare_memory(self, memory, patch_grid):
         """Project each round's shared K/V once, retaining its gradient graph."""
@@ -77,6 +92,7 @@ class MultiViewMotionDecoder(MotionDecoder):
         memory_valid: Tensor,
         patch_grid: tuple[int, int],
         prepared_memory=None,
+        spatial_geom: Tensor | None = None,
     ) -> Tensor:
         """
         Args:
@@ -148,6 +164,16 @@ class MultiViewMotionDecoder(MotionDecoder):
                  if shared_memory else pos_patches).repeat(1, grids, 1)
         pos_cross = (pos_q.reshape(cross_batch, -1, 2), pos_k)
 
+        spatial_mods = None
+        if self.spatial_geom_encoder is not None and spatial_geom is not None:
+            if spatial_geom.shape != (batch, patches, 7):
+                raise ValueError("spatial_geom must have shape [B, L, 7]")
+            mods = self.spatial_geom_encoder(spatial_geom.to(dtype=source_patches.dtype))
+            # [B, L, depth, 2, D] -> expand across target times to [depth, B*U, L, 2, D]
+            mods = mods.reshape(batch, patches, self.depth, 2, dim)
+            mods = mods[:, None].expand(batch, targets, patches, self.depth, 2, dim)
+            spatial_mods = mods.reshape(batch * targets, patches, self.depth, 2, dim).permute(2, 0, 1, 3, 4)
+
         checkpoint_round = self.use_checkpointing and self.training and torch.is_grad_enabled()
         for round_idx, (cross_block, self_block) in enumerate(zip(
             self.cross_blocks, self.self_blocks
@@ -169,22 +195,33 @@ class MultiViewMotionDecoder(MotionDecoder):
                 )
                 return result.reshape(batch * targets, patches + 1, dim)
 
-            def self_forward(q, condition_, block=self_block):
+            def self_forward(q, condition_, mod=None, block=self_block):
+                if mod is not None:
+                    scale_g, shift_g = mod[:, :, 0], mod[:, :, 1]
+                    prefix = q[:, :1]
+                    patched = q[:, 1:] * (1.0 + scale_g) + shift_g
+                    q = torch.cat((prefix, patched), dim=1)
                 return block(q, cond=condition_, pos=pos_q)
 
+            round_mod = spatial_mods[round_idx] if spatial_mods is not None else None
             if checkpoint_round:
                 query = checkpoint_fn(
                     cross_forward, query, kv, self.camera_bias[round_idx],
                     *(prepared_memory[round_idx] if prepared_memory is not None else ()),
                     use_reentrant=False,
                 )
-                query = checkpoint_fn(
-                    self_forward, query, condition, use_reentrant=False,
-                )
+                if round_mod is not None:
+                    query = checkpoint_fn(
+                        self_forward, query, condition, round_mod, use_reentrant=False,
+                    )
+                else:
+                    query = checkpoint_fn(
+                        self_forward, query, condition, use_reentrant=False,
+                    )
             else:
                 query = cross_forward(query, kv, self.camera_bias[round_idx],
                                       *(prepared_memory[round_idx] if prepared_memory is not None else ()))
-                query = self_forward(query, condition)
+                query = self_forward(query, condition, round_mod)
 
         return query.reshape(batch, targets, patches + 1, dim)
 

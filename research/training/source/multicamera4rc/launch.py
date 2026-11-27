@@ -20,6 +20,8 @@ import subprocess
 import sys
 import time
 
+from .training_options import add_experiment_options, add_initialization_options, experiment_argv, validate_experiment_options
+
 
 @dataclass(frozen=True)
 class GPU:
@@ -118,9 +120,7 @@ def build_parser():
     parser.add_argument("--gpus", type=_gpu_indices, default=(4, 5), help="nvidia-smi physical GPU indices; default 4,5")
     parser.add_argument("--data-config", default=str(Path(__file__).with_name("configs") / "kubric_multicam_native.yaml"))
     parser.add_argument("--output", help="Fresh run directory; default outputs/multicamera4rc_gpu4_5_TIMESTAMP")
-    weights = parser.add_mutually_exclusive_group(required=True)
-    weights.add_argument("--pretrained", help="Original 4RC .pth/.safetensors initialization")
-    weights.add_argument("--resume", help="Native model+optimizer checkpoint; steps is the total target")
+    add_initialization_options(parser, required=True)
     parser.add_argument("--reset-data-cursor", action="store_true",
                         help="With --resume, restart the sampler for a changed data configuration")
     parser.add_argument("--migrate-data-config", action="store_true",
@@ -128,8 +128,10 @@ def build_parser():
     parser.add_argument("--preset", choices=("giant", "tiny"), default="giant")
     parser.add_argument("--steps", type=int, default=20000)
     parser.add_argument("--batch-size", type=int, default=1, help="Batch size per GPU; default global batch size is 2")
-    parser.add_argument("--source-count", type=int, default=2, help="Decoded sources per clip; 0 decodes all")
-    parser.add_argument("--max-source-time-pairs", type=int, default=0)
+    parser.add_argument("--source-count", type=int,
+                        help="Decoded sources per clip; fresh default 2, resume uses the saved count; 0 decodes all")
+    parser.add_argument("--max-source-time-pairs", type=int,
+                        help="Decoded Q*T budget; fresh default 0, resume uses the saved budget")
     parser.add_argument("--workers", type=int, default=4, help="DataLoader workers per GPU")
     parser.add_argument('--balance-window', type=int)
     parser.add_argument('--balance-costs')
@@ -161,8 +163,7 @@ def build_parser():
     attention.add_argument("--no-query-chunking", action="store_true",
                            help="Disable attention and visibility query splitting, including resume")
     parser.add_argument("--amp-dtype", choices=("bfloat16", "float16"), default="bfloat16")
-    parser.add_argument("--freeze-pretrained-backbone", action="store_true")
-    parser.add_argument("--freeze-geometry", action="store_true")
+    add_experiment_options(parser)
     parser.add_argument("--prefer-motion-sources", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--no-checkpointing", action="store_true")
     parser.add_argument("--decoder-memory", choices=("all_observations", "target_time"),
@@ -187,23 +188,27 @@ def _command(args, python, data_config, weights, output):
     # Use explicit loopback addresses for this one-host launcher. B300's
     # hostname does not resolve to a local interface; --standalone can stall
     # before workers start when it infers the rendezvous node address.
+    weight_flag = "--resume" if args.resume else "--initialize-native" if args.initialize_native else "--pretrained"
     command = [python, "-m", "torch.distributed.run", "--nnodes=1",
                "--rdzv-backend=c10d", "--rdzv-endpoint=127.0.0.1:0",
                "--local-addr=127.0.0.1", "--rdzv-id=multicamera4rc",
                f"--nproc_per_node={len(args.gpus)}", "--log-dir", str(output / "torchrun"),
                "--tee", "3", "--module", "multicamera4rc.train",
                "--data-config", str(data_config), "--output", str(output),
-               "--resume" if args.resume else "--pretrained", str(weights),
+               weight_flag, str(weights),
                "--preset", args.preset, "--device", "cuda", "--amp", "--amp-dtype", args.amp_dtype]
-    for name in ("steps", "batch_size", "gradient_accumulation", "source_count", "max_source_time_pairs", "workers", "save_every", "lr",
+    for name in ("steps", "batch_size", "gradient_accumulation", "workers", "save_every", "lr",
                  "backbone_lr", "refinement_lr", "weight_decay", "clip_grad", "seed", "cpu_threads"):
         command.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
-    for name in ("freeze_pretrained_backbone", "freeze_geometry", "no_checkpointing", "partial_pretrained", "reset_data_cursor", "migrate_data_config", "override_lr", "prefer_motion_sources", "reset_time_projections"):
+    for name in ("no_checkpointing", "partial_pretrained", "reset_data_cursor", "migrate_data_config", "override_lr", "prefer_motion_sources", "reset_time_projections"):
         if getattr(args, name):
             command.append("--" + name.replace("_", "-"))
     if args.prefer_motion_sources is False:
         command.append("--no-prefer-motion-sources")
-    for name in ("loss_profile", "loss_config", "lr_schedule", "warmup_steps", "min_lr_ratio", "warmup_start_ratio", "lr_end_step", "decoder_memory", "time_origin", "principal_point_mode", "intrinsics_sharing", "geometry_lr_multiplier", "geometry_lr_warmup_steps"):
+    for name in ("source_count", "max_source_time_pairs", "loss_profile", "loss_config", "lr_schedule",
+                 "warmup_steps", "min_lr_ratio", "warmup_start_ratio", "lr_end_step", "decoder_memory",
+                 "time_origin", "principal_point_mode", "intrinsics_sharing", "geometry_lr_multiplier",
+                 "geometry_lr_warmup_steps"):
         value = getattr(args, name)
         if name == "loss_profile" and args.loss_config:
             continue
@@ -221,15 +226,17 @@ def _command(args, python, data_config, weights, output):
             command.append(('--' if getattr(args, name) else '--no-') + name.replace('_', '-'))
     if args.profile_step_timing:
         command.append('--profile-step-timing')
-    return command
+    return command + experiment_argv(args)
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    if min(args.steps, args.batch_size, args.save_every, args.cpu_threads) <= 0 or args.source_count < 0 or args.workers < 0 or args.max_source_time_pairs < 0:
+    validate_experiment_options(parser, args)
+    if (min(args.steps, args.batch_size, args.save_every, args.cpu_threads, args.gradient_accumulation) <= 0
+            or args.workers < 0 or any(v is not None and v < 0 for v in (args.source_count, args.max_source_time_pairs))):
         parser.error("steps, batch size, save interval and threads must be positive; source count/workers nonnegative")
-    if not all(math.isfinite(value) and value > 0 for value in (args.lr, args.backbone_lr, args.clip_grad)):
+    if not all(math.isfinite(value) and value > 0 for value in (args.lr, args.backbone_lr, args.refinement_lr, args.clip_grad)):
         parser.error("learning rates and clip-grad must be finite and positive")
     if not math.isfinite(args.weight_decay) or args.weight_decay < 0 or not math.isfinite(args.wait_free) or args.wait_free < 0:
         parser.error("weight-decay and wait-free must be finite and nonnegative")
@@ -260,7 +267,7 @@ def main(argv=None):
     # and lose the packages installed in the requested training environment.
     python = str(Path(python).absolute())
     data_config = Path(args.data_config).expanduser().resolve()
-    weights = Path(args.resume or args.pretrained).expanduser().resolve()
+    weights = Path(args.resume or args.initialize_native or args.pretrained).expanduser().resolve()
     if not weights.is_file():
         parser.error(f"Initialization checkpoint does not exist: {weights}")
     try:
@@ -279,7 +286,9 @@ def main(argv=None):
               "local_rank_to_physical_gpu": {str(rank): gpu.index for rank, gpu in enumerate(selected)},
               "gpus": [asdict(gpu) for gpu in selected],
               "existing_compute_processes": [asdict(process) for process in active],
-              "global_batch_size": args.batch_size * len(args.gpus), "data": data,
+              "global_batch_size": args.batch_size * len(args.gpus),
+              "effective_batch_size": args.batch_size * len(args.gpus) * args.gradient_accumulation,
+              "data": data,
               "resource_policy": {"allow_shared": args.allow_shared, "wait_free_seconds": args.wait_free,
                                   "wait_until_free": args.wait_until_free},
               "output": str(output), "environment": environment, "argv": command,

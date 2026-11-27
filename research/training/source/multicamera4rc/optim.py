@@ -8,7 +8,7 @@ def _group_name(name, separate_geometry=False):
         return 'refinement'
     if name.startswith('backbone.pretrained.') and not name.endswith('camera_relation_weight'):
         return 'backbone'
-    if separate_geometry and name.startswith(('head.', 'cam_dec.')):
+    if separate_geometry and name.startswith(('head.', 'cam_dec.', 'depth_refiner.')):
         return 'geometry'
     return 'heads'
 

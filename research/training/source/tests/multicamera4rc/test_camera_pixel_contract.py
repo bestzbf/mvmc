@@ -9,6 +9,19 @@ from multicamera4rc.datasets.bridge import prepare_clip
 from multicamera4rc.losses import MultiCamera4RCLoss
 
 
+@pytest.mark.parametrize("mode", ["legacy", "log_focal"])
+def test_matrix_camera_loss_on_different_pixel_grids(mode):
+    k_pred = torch.tensor([[[[18., 0., 10.], [0., 15., 6.], [0., 0., 1.]]]], requires_grad=True)
+    transform = torch.tensor([[4., 0., 1.5], [0., 2., .5], [0., 0., 1.]])
+    target = dict(K=transform @ k_pred.detach(), depth=torch.zeros(1, 1, 24, 80))
+    pred = dict(K=k_pred, depth=torch.zeros(1, 1, 12, 20))
+    criterion = MultiCamera4RCLoss(depth_weight=0., intrinsics_loss_mode=mode)
+    assert criterion(pred, target)["camera"].item() == pytest.approx(0.)
+    target["K"][..., 0, 2] -= 1
+    criterion(pred, target)["loss"].backward()
+    assert k_pred.grad[..., 0, 2].item() > 0
+
+
 @pytest.mark.parametrize("use_camera_encoding", [False, True])
 def test_component_camera_loss_preserves_half_pixel_intrinsics(use_camera_encoding):
     k_pred = torch.tensor([[[[18., 0., 10.], [0., 15., 6.], [0., 0., 1.]]]])

@@ -244,7 +244,21 @@ def main(argv=None):
     if args.depth_percentile is not None and not (0 < args.depth_percentile <= 100):
         parser.error("--depth-percentile must be in (0, 100]")
     predictions = Path(args.predictions).resolve()
-    files = sorted(predictions.glob("clip_*.pt")) if predictions.is_dir() else []
+    index = predictions / "inference.json"
+    receipt = json.loads(index.read_text()) if index.is_file() else {}
+    if "prediction_files" in receipt:
+        names = receipt["prediction_files"]
+        if receipt.get("stage") != "complete":
+            parser.error(f"Inference is incomplete: {index}")
+        if (not isinstance(names, list)
+                or any(not isinstance(name, str) or not re.fullmatch(r"clip_\d+\.pt", name) for name in names)
+                or len(set(names)) != len(names)):
+            parser.error(f"Invalid prediction file list: {index}")
+        files = [predictions / name for name in names]
+        if not all(path.is_file() for path in files):
+            parser.error(f"Inference output is missing a recorded prediction: {index}")
+    else:
+        files = sorted(predictions.glob("clip_*.pt")) if predictions.is_dir() else []
     if not files:
         parser.error(f"No clip_*.pt predictions found in {predictions}")
     output = Path(args.output).resolve()

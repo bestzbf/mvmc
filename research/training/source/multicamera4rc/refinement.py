@@ -56,6 +56,8 @@ class TrajectoryRefiner(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self.return_matching_evidence = False
+        self.return_iterations = False
         d, p = config.refinement_dim, config.patch_size
         self.feature_projection = nn.Sequential(nn.LayerNorm(2 * config.embed_dim),
                                                  nn.Linear(2 * config.embed_dim, d))
@@ -106,7 +108,8 @@ class TrajectoryRefiner(nn.Module):
             for level in range(self.config.refinement_levels))
 
     def matching_evidence(self, points, source, target, depth, confidence, K, c2w,
-                          observation_valid, same_camera, scale, image_hw, target_pyramid=None):
+                          observation_valid, same_camera, scale, image_hw, target_pyramid=None,
+                          return_logits=False):
         """Compress local windows immediately into scalar correlations.
 
         Each scale uses one batched grid_sample. No Python loop over pixels,
@@ -138,7 +141,8 @@ class TrajectoryRefiner(nn.Module):
         descriptor = descriptor[:, None, None, :, None, :]
         target_pyramid = self.prepare_pyramid(target) if target_pyramid is None else target_pyramid
         correlation, supports = [], []
-        for feature in target_pyramid:
+        matching = None
+        for level, feature in enumerate(target_pyramid):
             lh, lw = feature.shape[-2:]
             offsets = self.offsets.to(grid) * grid.new_tensor((2 / lw, 2 / lh))
             window = grid[..., None, :] + offsets
@@ -148,6 +152,9 @@ class TrajectoryRefiner(nn.Module):
             score = (samples * descriptor).sum(-1).masked_fill(~support, -1.)
             correlation.append(score)
             supports.append(support.any(-1))
+            if return_logits and level == 0:
+                offsets_uv = self.offsets.to(grid) * grid.new_tensor((W / lw, H / lh))
+                matching = (score, uv.detach(), support.detach(), offsets_uv.detach())
         supported = torch.stack(supports).any(0)
         with torch.no_grad():
             divisor = scale[:, None, None, None]
@@ -170,6 +177,8 @@ class TrajectoryRefiner(nn.Module):
         evidence = self.view_encoder(torch.cat((*correlation, geometry), -1))
         weights = self.view_gate(evidence).sigmoid() * supported[..., None]
         pooled = (evidence * weights).sum(2) / weights.sum(2).clamp_min(1e-6)
+        if return_logits:
+            return pooled, supported.float().mean((1, 2, 3)), matching
         return pooled, supported.float().mean((1, 2, 3))
 
     def forward(self, trajectory, motion_features, source_features, target_features,
@@ -191,16 +200,24 @@ class TrajectoryRefiner(nn.Module):
         hidden = feature + source[:, None] + time[:, :, None]
         correction = torch.zeros_like(initial)
         support = trajectory.new_zeros(b)
-        for _ in range(self.config.refinement_iterations):
+        matching = None
+        iter_corrs = []
+        k_iters = self.config.refinement_iterations
+        for iteration in range(k_iters):
             current = initial + correction
             xyz = torch.cat((current.detach() - anchor.detach()[:, None],
                              anchor.detach()[:, None].expand_as(current)), -1) / scale[:, None, None, None]
             state = xyz.sign() * torch.log1p(xyz.abs())
             evidence = torch.zeros_like(hidden)
             if self.config.refinement_matching:
-                evidence, support = self.matching_evidence(current, source_features, target_features,
+                want_match = self.return_matching_evidence and (iteration == k_iters - 1)
+                res = self.matching_evidence(current, source_features, target_features,
                     target_depth, target_conf, target_K, target_c2w, target_valid,
-                    same_camera, scale, (H, W), target_pyramid)
+                    same_camera, scale, (H, W), target_pyramid, return_logits=want_match)
+                if want_match:
+                    evidence, support, matching = res
+                else:
+                    evidence, support = res
             hidden = hidden + evidence + self.state_encoder(state.clamp(-10, 10))
             if self.config.refinement_temporal:
                 hidden = self.temporal(hidden, time_valid)
@@ -208,7 +225,23 @@ class TrajectoryRefiner(nn.Module):
             step = self.delta_head(hidden).tanh() * scale[:, None, None, None] * self.config.refinement_max_update
             step = step - gather_observations(step, anchor_slot)[:, None]
             correction = correction + step * time_valid[:, :, None, None]
+            if self.return_iterations and iteration < k_iters - 1:
+                iter_corrs.append(correction)
         mask = self.upsample_mask(source_features)
         dense = convex_upsample(correction.reshape(b, u, h, w, 3), mask, self.config.patch_size)
-        return dict(correction=dense, match_fraction=support.detach(),
-                    correction_relative_norm=(correction.detach().norm(dim=-1) / scale[:, None, None]).mean((1, 2)))
+        result = dict(correction=dense, match_fraction=support.detach(),
+                      correction_relative_norm=(correction.detach().norm(dim=-1) / scale[:, None, None]).mean((1, 2)))
+        if iter_corrs:
+            result["iteration_corrections"] = torch.stack([
+                convex_upsample(c_it.reshape(b, u, h, w, 3), mask, self.config.patch_size)
+                for c_it in iter_corrs
+            ], dim=1)
+        if matching is not None:
+            result.update(
+                matching_logits=matching[0],
+                matching_center_uv=matching[1],
+                matching_support=matching[2],
+                matching_offsets_uv=matching[3],
+                matching_patch_grid=(h, w),
+            )
+        return result

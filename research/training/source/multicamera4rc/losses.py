@@ -106,7 +106,16 @@ class MultiCamera4RCLoss(nn.Module):
                  joint_geometry_options: Mapping | None = None,
                  reprojection_options: Mapping | None = None,
                  depth_objective_options: Mapping | None = None,
+                 point_gradient_options: Mapping | None = None,
                  auxiliary_motion_options: Mapping | None = None,
+                 patch_matching_options: Mapping | None = None,
+                 depth_gradient_edge_threshold: float | None = None,
+                 depth_edge_band_weight: float = 0.0,
+                 depth_edge_band_threshold: float = 0.03,
+                 depth_refiner_coarse_weight: float = 0.5,
+                 refinement_iteration_weight: float = 0.0,
+                 refinement_iteration_gamma: float = 0.8,
+                 coarse_trajectory_weight: float = 0.0,
                  weights: Mapping[str, float] | None = None, *,
                  pseudo_trajectory_base_gradient_scale: float = 1.0):
         super().__init__()
@@ -197,9 +206,41 @@ class MultiCamera4RCLoss(nn.Module):
         from .depth_objectives import DepthObjectiveOptions
         self.depth_objective_options = (None if depth_objective_options is None else
                                         DepthObjectiveOptions(**dict(depth_objective_options)))
+        from .point_gradient import PointGradientOptions
+        self.point_gradient_options = (None if point_gradient_options is None else
+                                       PointGradientOptions(**dict(point_gradient_options)))
         from .auxiliary_motion import AuxiliaryMotionOptions
         self.auxiliary_motion_options = (None if auxiliary_motion_options is None else
                                          AuxiliaryMotionOptions(**dict(auxiliary_motion_options)))
+        from .patch_matching import PatchMatchingOptions
+        self.patch_matching_options = (None if patch_matching_options is None else
+                                       PatchMatchingOptions(**dict(patch_matching_options)))
+        if depth_gradient_edge_threshold is not None and (
+                isinstance(depth_gradient_edge_threshold, bool)
+                or not math.isfinite(depth_gradient_edge_threshold)
+                or not 0 < depth_gradient_edge_threshold <= 1):
+            raise ValueError("depth_gradient_edge_threshold must be None or in (0, 1]")
+        self.depth_gradient_edge_threshold = (
+            None if depth_gradient_edge_threshold is None else float(depth_gradient_edge_threshold)
+        )
+        for name, val in (
+            ("depth_edge_band_weight", depth_edge_band_weight),
+            ("depth_refiner_coarse_weight", depth_refiner_coarse_weight),
+            ("refinement_iteration_weight", refinement_iteration_weight),
+            ("coarse_trajectory_weight", coarse_trajectory_weight),
+        ):
+            if isinstance(val, bool) or not math.isfinite(val) or val < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if isinstance(depth_edge_band_threshold, bool) or not math.isfinite(depth_edge_band_threshold) or not 0 < depth_edge_band_threshold <= 1:
+            raise ValueError("depth_edge_band_threshold must be finite and in (0, 1]")
+        if isinstance(refinement_iteration_gamma, bool) or not math.isfinite(refinement_iteration_gamma) or not 0 < refinement_iteration_gamma <= 1:
+            raise ValueError("refinement_iteration_gamma must be finite and in (0, 1]")
+        self.depth_edge_band_weight = float(depth_edge_band_weight)
+        self.depth_edge_band_threshold = float(depth_edge_band_threshold)
+        self.depth_refiner_coarse_weight = float(depth_refiner_coarse_weight)
+        self.refinement_iteration_weight = float(refinement_iteration_weight)
+        self.refinement_iteration_gamma = float(refinement_iteration_gamma)
+        self.coarse_trajectory_weight = float(coarse_trajectory_weight)
 
     def to_config(self):
         reprojection = asdict(self.reprojection_options) if self.reprojection_options is not None else None
@@ -220,12 +261,30 @@ class MultiCamera4RCLoss(nn.Module):
                     **(dict(geometry_source_min_pixels=self.geometry_source_min_pixels)
                        if self.geometry_source_min_pixels else {}),
                     **(dict(reprojection_options=reprojection) if reprojection is not None else {}),
-                    **(dict(joint_geometry_options=asdict(self.joint_geometry_options))
+                    **(dict(joint_geometry_options=(self.joint_geometry_options.to_config()
+                        if hasattr(self.joint_geometry_options, 'to_config')
+                        else asdict(self.joint_geometry_options)))
                        if self.joint_geometry_options is not None else {}),
                     **(dict(depth_objective_options=asdict(self.depth_objective_options))
                        if self.depth_objective_options is not None else {}),
+                    **(dict(point_gradient_options=self.point_gradient_options.to_config())
+                       if self.point_gradient_options is not None else {}),
                     **(dict(auxiliary_motion_options=asdict(self.auxiliary_motion_options))
                        if self.auxiliary_motion_options is not None else {}),
+                    **(dict(patch_matching_options=self.patch_matching_options.to_config())
+                       if self.patch_matching_options is not None else {}),
+                    **(dict(depth_gradient_edge_threshold=self.depth_gradient_edge_threshold)
+                       if self.depth_gradient_edge_threshold is not None else {}),
+                    **(dict(depth_edge_band_weight=self.depth_edge_band_weight,
+                            depth_edge_band_threshold=self.depth_edge_band_threshold)
+                       if self.depth_edge_band_weight else {}),
+                    **(dict(depth_refiner_coarse_weight=self.depth_refiner_coarse_weight)
+                       if self.depth_refiner_coarse_weight != 0.5 else {}),
+                    **(dict(refinement_iteration_weight=self.refinement_iteration_weight,
+                            refinement_iteration_gamma=self.refinement_iteration_gamma)
+                       if self.refinement_iteration_weight else {}),
+                    **(dict(coarse_trajectory_weight=self.coarse_trajectory_weight)
+                       if self.coarse_trajectory_weight else {}),
                     **(dict(cross_camera_3d_weight=self.cross_camera_3d_weight)
                        if self.cross_camera_3d_weight else {}),
                     **(dict(query_pair_weight=self.query_pair_weight,
@@ -362,6 +421,7 @@ class MultiCamera4RCLoss(nn.Module):
         return eligible.reshape(*eligible.shape, *((1,) * (len(target_shape) - 3)))
 
     def _camera_components(self, pred, target):
+        from .geometry import resize_intrinsics
         from .vendor.utils.transform import mat_to_quat
 
         terms = {}
@@ -402,9 +462,7 @@ class MultiCamera4RCLoss(nn.Module):
                 terms["camera_rotation"] = torch.minimum((q-gt_q).abs().mean(-1), (q+gt_q).abs().mean(-1)).mean()
             else:
                 height, width = target["depth"].shape[-2:] if "depth" in target else pred["depth"].shape[-2:]
-                source_h, source_w = pred["depth"].shape[-2:]
-                ratio = p.new_tensor((width/source_w, height/source_h, 1))
-                principal = p[..., :2, 2]*ratio[:2] + (ratio[:2]-1)/2
+                p = resize_intrinsics(p, pred["depth"].shape[-2:], (height, width))
                 gt_focal = torch.stack((t[..., 1, 1], t[..., 0, 0]), -1)
                 if (gt_focal <= 0).any():
                     raise ValueError("supervised camera focal lengths must be positive")
@@ -413,11 +471,11 @@ class MultiCamera4RCLoss(nn.Module):
                 if "camera_encoding" in pred:
                     fov = pred["camera_encoding"][valid][..., 7:9].float().clamp(0, math.pi-1e-4)
                 else:
-                    focal = torch.stack((p[..., 1, 1]*ratio[1], p[..., 0, 0]*ratio[0]), -1)
+                    focal = torch.stack((p[..., 1, 1], p[..., 0, 0]), -1)
                     fov = 2*torch.atan(half_size/focal.clamp_min(1e-8))
                 terms["camera_fov"] = (fov-gt_fov).abs().mean()
                 normalizer = p.new_tensor((width, height))
-                terms["camera_principal"] = ((principal-t[..., :2, 2])/normalizer).abs().mean()
+                terms["camera_principal"] = ((p[..., :2, 2]-t[..., :2, 2])/normalizer).abs().mean()
         return terms
 
     def _sparse_losses(self, pred: Mapping[str, Tensor], target: Mapping[str, Tensor],
@@ -649,6 +707,9 @@ class MultiCamera4RCLoss(nn.Module):
                     left[axis], right[axis] = slice(None, -1), slice(1, None)
                     left, right = tuple(left), tuple(right)
                     pair_valid = mask[left] & mask[right]
+                    if self.depth_gradient_edge_threshold is not None:
+                        near = torch.minimum(gt[left], gt[right]).clamp_min(1e-6)
+                        pair_valid = pair_valid & ((gt[right] - gt[left]).abs() <= self.depth_gradient_edge_threshold * near)
                     if pair_valid.any():
                         pair_conf = None if conf is None else (conf[left]+conf[right])/2
                         fit, penalty = self._regression(p[right]-p[left], gt[right]-gt[left], pair_valid, pair_conf, task="depth_gradient")
@@ -681,6 +742,61 @@ class MultiCamera4RCLoss(nn.Module):
                              or self.depth_objective_options.log_bias_weight
                              or self.depth_objective_options.temporal_scale_weight)
             supervised = supervised or (bool(depth_enabled) and bool(valid.any()))
+
+        if (self.point_gradient_options is not None and self.point_gradient_options.weight
+                and 'depth' in target):
+            from .point_gradient import point_gradient_loss
+            truth = target['depth'].to(tensor.device).float()
+            estimate = _resize_scalar(pred['depth'], tuple(truth.shape[-2:])).float()
+            valid = self._observation_mask(
+                _valid_mask(truth, target.get('depth_valid')) & (truth > 0), pred)
+            if 'K' not in target:
+                raise ValueError('point-gradient supervision requires GT K')
+            K = target['K'].to(tensor.device)
+            if K.shape[-2:] != (3, 3):
+                raise ValueError('point-gradient supervision requires matrix GT K')
+            if K.shape[1] != truth.shape[1]:
+                raise ValueError('point-gradient GT K and depth observation counts disagree')
+            point_terms, point_total = point_gradient_loss(
+                estimate, truth, valid, K, self.point_gradient_options)
+            terms.update(point_terms)
+            total = total + point_total
+            supervised = supervised or bool(point_terms)
+
+        if self.depth_edge_band_weight > 0 and "depth" in target:
+            from .edges import gt_depth_edge_band
+            truth = target["depth"].to(tensor.device).float()
+            estimate = _resize_scalar(pred["depth"], tuple(truth.shape[-2:])).float()
+            valid = self._observation_mask(_valid_mask(truth, target.get("depth_valid")) & (truth > 0), pred)
+            band = gt_depth_edge_band(truth, valid, rel_threshold=self.depth_edge_band_threshold, dilation_radius=3)
+            if band.any():
+                if not torch.isfinite(estimate[band]).all():
+                    raise FloatingPointError("non-finite depth prediction on GT edge band")
+                band_err = ((estimate[band] - truth[band]).abs() / truth[band].clamp_min(1e-4)).mean()
+                terms["depth_edge_band"] = band_err
+                terms["depth_edge_band_pixels"] = band.sum().float()
+                total = total + self.depth_edge_band_weight * band_err
+                supervised = True
+
+        if "coarse_depth" in pred and "depth" in target and self.weights["depth"] > 0 and self.depth_refiner_coarse_weight > 0:
+            # Pi4 Eq. (10): keep pre-refiner DualDPT depth anchored alongside refined depth.
+            truth = target["depth"].to(tensor.device).float()
+            coarse_est = _resize_scalar(pred["coarse_depth"], tuple(truth.shape[-2:])).float()
+            valid = self._observation_mask(_valid_mask(truth, target.get("depth_valid")) & (truth > 0), pred)
+            if valid.any():
+                if not torch.isfinite(coarse_est[valid]).all():
+                    raise FloatingPointError("non-finite coarse depth prediction on valid GT")
+                coarse_l1 = (coarse_est[valid] - truth[valid]).abs().mean()
+                coarse_loss = coarse_l1
+                if self.point_gradient_options is not None and self.point_gradient_options.weight and "K" in target:
+                    from .point_gradient import point_gradient_loss
+                    _, coarse_pg = point_gradient_loss(
+                        coarse_est, truth, valid, target["K"].to(tensor.device), self.point_gradient_options
+                    )
+                    coarse_loss = coarse_loss + coarse_pg
+                terms["coarse_depth_loss"] = coarse_loss
+                total = total + self.depth_refiner_coarse_weight * coarse_loss
+                supervised = True
 
         if "displacement" in target and self.weights["velocity"] > 0:
             truth = target["displacement"].to(tensor.device).float()
@@ -743,12 +859,8 @@ class MultiCamera4RCLoss(nn.Module):
                 source_size = pred["depth"].shape[-2:] if "depth" in pred else None
                 target_size = target["depth"].shape[-2:] if "depth" in target else source_size
                 if source_size is not None and target_size is not None:
-                    ratio = estimate.new_tensor((target_size[1] / source_size[1],
-                                                 target_size[0] / source_size[0], 1))
-                    estimate = estimate * ratio[None, None, :, None]
-                    if self.intrinsics_loss_mode != "legacy":
-                        estimate = estimate.clone()
-                        estimate[..., :2, 2] += (ratio[:2]-1)/2
+                    from .geometry import resize_intrinsics
+                    estimate = resize_intrinsics(estimate, source_size, target_size)
             valid = torch.isfinite(truth).all(dim=(-2, -1))
             if "camera_valid" in target:
                 valid = valid & torch.broadcast_to(target["camera_valid"].to(valid.device).bool(), valid.shape)
@@ -860,8 +972,54 @@ class MultiCamera4RCLoss(nn.Module):
                 or (opts.static_displacement_weight > 0 and "joint_static_point_times" in joint_terms)
                 or (opts.baseline_relative_weight > 0 and "joint_baseline_pairs" in joint_terms)
                 or (opts.depth_baseline_scale_weight > 0 and "joint_scale_pairs" in joint_terms)
+                or (opts.temporal_rotation_weight > 0 and 'joint_temporal_rotation_pairs' in joint_terms)
+                or (opts.temporal_translation_weight > 0 and 'joint_temporal_translation_pairs' in joint_terms)
+                or (opts.temporal_relative_point_weight > 0
+                    and 'joint_temporal_relative_point_pairs' in joint_terms)
+                or (opts.cross_camera_relative_point_weight > 0
+                    and 'joint_cross_camera_relative_point_pairs' in joint_terms)
             )
             supervised = supervised or joint_supervised
+
+        if self.coarse_trajectory_weight > 0 and "coarse_trajectory" in pred and "trajectory" in target:
+            truth = target["trajectory"].to(tensor.device).float()
+            est = _resize_vector(pred["coarse_trajectory"], tuple(truth.shape[-3:-1])).float()
+            valid = self._source_mask(_valid_mask(truth, target.get("trajectory_valid"), vector=True), pred)
+            if valid.any():
+                pw = self._foreground_weights(target, valid)
+                c_fit, _ = self._regression(est, truth, valid, None, None, pw, task="trajectory")
+                terms["coarse_trajectory_loss"] = c_fit
+                total = total + self.coarse_trajectory_weight * c_fit
+                supervised = True
+
+        if self.refinement_iteration_weight > 0 and "refinement_iterations" in pred and "trajectory" in target:
+            truth = target["trajectory"].to(tensor.device).float()
+            valid = self._source_mask(_valid_mask(truth, target.get("trajectory_valid"), vector=True), pred)
+            if valid.any():
+                iters = pred["refinement_iterations"]  # [B, Q, K-1, T, H, W, 3]
+                k_prev = iters.shape[2]
+                pw = self._foreground_weights(target, valid)
+                iter_losses = []
+                weight_sum = 0.0
+                for idx in range(k_prev):
+                    # idx=k_prev-1 is the iteration immediately before final (gamma^1).
+                    w_k = self.refinement_iteration_gamma ** (k_prev - idx)
+                    est_k = _resize_vector(iters[:, :, idx], tuple(truth.shape[-3:-1])).float()
+                    fit_k, _ = self._regression(est_k, truth, valid, None, None, pw, task="trajectory")
+                    iter_losses.append(w_k * fit_k)
+                    weight_sum += w_k
+                if iter_losses and weight_sum > 0:
+                    iter_loss = torch.stack(iter_losses).sum() / weight_sum
+                    terms["refinement_iteration_loss"] = iter_loss
+                    total = total + self.refinement_iteration_weight * iter_loss
+                    supervised = True
+
+        if self.patch_matching_options is not None and self.patch_matching_options.weight:
+            from .patch_matching import patch_matching_losses
+            pm_terms, pm_total = patch_matching_losses(pred, target, self.patch_matching_options)
+            terms.update(pm_terms)
+            total = total + pm_total
+            supervised = supervised or (pm_terms.get("patch_matching_pairs", zero) > 0)
 
         if self.auxiliary_motion_options is not None:
             from .auxiliary_motion import auxiliary_motion_losses

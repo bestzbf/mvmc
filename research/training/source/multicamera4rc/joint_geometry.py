@@ -4,7 +4,7 @@ All translations/depths stay in the existing common training scene scale.
 Authoritative GT defines masks. Confidence and predicted visibility cannot
 remove a residual. These are candidate objectives, not benchmark protocols.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
 import torch
 from .metadata import gather_observations
@@ -14,6 +14,12 @@ JOINT_GEOMETRY_METRICS = (
     'joint_source_log_depth', 'joint_source_xyz_epe', 'joint_source_pixels', 'joint_source_delta_px',
     'joint_relative_rotation_chordal', 'joint_rotation_pairs',
     'joint_relative_translation_epe', 'joint_translation_pairs',
+    'joint_temporal_relative_rotation_chordal', 'joint_temporal_rotation_pairs',
+    'joint_temporal_relative_translation_epe', 'joint_temporal_translation_pairs',
+    'joint_temporal_relative_point_epe', 'joint_temporal_relative_point_pairs',
+    'joint_temporal_relative_point_pixels',
+    'joint_cross_camera_relative_point_epe', 'joint_cross_camera_relative_point_pairs',
+    'joint_cross_camera_relative_point_pixels',
     'joint_dynamic_displacement_epe', 'joint_dynamic_point_times',
     'joint_static_displacement_epe', 'joint_static_point_times',
     'joint_baseline_relative', 'joint_baseline_ratio', 'joint_baseline_pairs',
@@ -32,17 +38,307 @@ class JointGeometryOptions:
     baseline_relative_weight: float = 0.
     depth_baseline_scale_weight: float = 0.
     baseline_min_normalized: float = 1e-3
+    # Opt-in temporal camera-pair objective.  The existing relative-pose
+    # objective remains same-time/cross-camera only; these weights are kept
+    # separate so enabling temporal pairs cannot silently change a checkpoint.
+    temporal_rotation_weight: float = 0.
+    temporal_translation_weight: float = 0.
+    temporal_relative_point_weight: float = 0.
+    temporal_max_pairs_per_bin: int = 32
+    temporal_relative_point_max_pixels: int = 4096
+    # Opt-in same-time cross-camera relative-point consistency (works on dynamic & static scenes).
+    cross_camera_relative_point_weight: float = 0.
+    cross_camera_relative_point_max_pixels: int = 4096
 
     def __post_init__(self):
         for k in ('source_anchor_weight','relative_pose_weight',
                   'dynamic_displacement_weight','static_displacement_weight',
-                  'baseline_relative_weight','depth_baseline_scale_weight'):
+                  'baseline_relative_weight','depth_baseline_scale_weight',
+                  'temporal_rotation_weight','temporal_translation_weight',
+                  'temporal_relative_point_weight',
+                  'cross_camera_relative_point_weight'):
             v=getattr(self,k)
             if isinstance(v,bool) or not math.isfinite(v) or v<0:
                 raise ValueError(k+' must be finite and nonnegative')
         if not math.isfinite(self.baseline_min_normalized) or self.baseline_min_normalized <= 0:
             raise ValueError('baseline_min_normalized must be positive and finite')
+        if (isinstance(self.temporal_max_pairs_per_bin, bool)
+                or not isinstance(self.temporal_max_pairs_per_bin, int)
+                or self.temporal_max_pairs_per_bin <= 0):
+            raise ValueError('temporal_max_pairs_per_bin must be a positive integer')
+        for max_px_key in ('temporal_relative_point_max_pixels', 'cross_camera_relative_point_max_pixels'):
+            val = getattr(self, max_px_key)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(max_px_key + ' must be a positive integer')
         if not isinstance(self.diagnostics,bool):raise ValueError('diagnostics must be bool')
+
+    def to_config(self):
+        """Serialize without adding disabled experimental keys to old configs."""
+        values = asdict(self)
+        for key in ('temporal_rotation_weight', 'temporal_translation_weight',
+                    'temporal_relative_point_weight', 'cross_camera_relative_point_weight'):
+            if values[key] == 0:
+                values.pop(key)
+        if not any((self.temporal_rotation_weight, self.temporal_translation_weight,
+                    self.temporal_relative_point_weight)):
+            values.pop('temporal_max_pairs_per_bin', None)
+            values.pop('temporal_relative_point_max_pixels', None)
+        elif self.temporal_relative_point_weight == 0:
+            values.pop('temporal_relative_point_max_pixels', None)
+        if self.cross_camera_relative_point_weight == 0:
+            values.pop('cross_camera_relative_point_max_pixels', None)
+        return values
+
+
+def _temporal_pairs(valid, camera_id, time_idx, max_pairs_per_bin, source_valid=None):
+    """Select chronological same-camera pairs by frame gap, capped per clip/bin."""
+    if valid.ndim != 2 or camera_id.shape != valid.shape or time_idx.shape != valid.shape:
+        raise ValueError('temporal pair metadata must be [B,S]')
+    # Stable lexicographic ordering makes the sample independent of observation
+    # packing. The prepared batch contract has unique camera/time observations.
+    by_time = time_idx.argsort(dim=1, stable=True)
+    order = by_time.gather(1, camera_id.gather(1, by_time).argsort(dim=1, stable=True))
+    valid, camera_id, time_idx = (value.gather(1, order) for value in (valid, camera_id, time_idx))
+    if source_valid is not None:
+        source_valid = source_valid.gather(1, order)
+    gaps = time_idx[:, None, :] - time_idx[:, :, None]
+    eligible = (valid[:, :, None] & valid[:, None, :]
+                & (camera_id[:, :, None] == camera_id[:, None, :]))
+    if source_valid is not None:
+        eligible &= source_valid[:, :, None]
+    bins = torch.stack(((gaps > 0) & (gaps <= 4),
+                        (gaps > 4) & (gaps <= 16), gaps > 16), dim=1)
+    eligible = (eligible[:, None] & bins).flatten(2)
+    count = eligible.sum(dim=-1, keepdim=True)
+    denominator = count.clamp_min(1)
+    cap = count.clamp_max(max_pairs_per_bin)
+    rank = eligible.cumsum(dim=-1)
+    # Select evenly spaced pairs by rank without advancing RNG or taking any
+    # per-pair data from the accelerator back to the CPU.
+    keep = eligible & ((rank * cap // denominator) > ((rank - 1) * cap // denominator))
+    b, gap_bin, i, j = keep.reshape(len(valid), 3, valid.shape[1], valid.shape[1]).nonzero(as_tuple=True)
+    return b, gap_bin, order[b, i], order[b, j]
+
+
+def _mean_temporal_bins(error, batch_idx, gap_bin, batch_size):
+    """Average nonempty frame-gap bins equally within each clip."""
+    ids = batch_idx * 3 + gap_bin
+    members = torch.arange(batch_size * 3, device=ids.device)[:, None] == ids
+    counts = members.sum(dim=1).reshape(batch_size, 3)
+    means = (members * error).sum(dim=1).reshape(batch_size, 3) / counts.clamp_min(1)
+    present = (counts > 0).sum(dim=1)
+    return (means.sum(dim=1) / present.clamp_min(1))[present > 0].mean()
+
+
+def _temporal_pose_losses(p, g, pred, target, options):
+    device = p.device
+    valid = pred['observation_valid'].bool() & torch.isfinite(g[..., :3, :3]).all((-1, -2))
+    if 'camera_valid' in target:
+        valid &= target['camera_valid'].to(device).bool()
+    # Stereo4D's camera-only materializer shares an SfM / pseudo-track gauge.
+    # Keep existing supervision on those clips and leave temporal additions
+    # for authoritative calibration in this experiment.
+    if 'sparse_trajectory_is_pseudo' in target:
+        valid &= ~target['sparse_trajectory_is_pseudo'].to(device).bool()[:, None]
+    rotation = p[..., :3, :3]
+    gt_rotation = g[..., :3, :3]
+    total, metrics = p.new_zeros(()), {}
+    for component, weight in (('rotation', options.temporal_rotation_weight),
+                              ('translation', options.temporal_translation_weight)):
+        if weight == 0:
+            continue
+        use = valid
+        if component == 'translation':
+            translation_valid = target.get('camera_translation_valid', valid).to(device).bool()
+            use = valid & translation_valid & torch.isfinite(g[..., :3, 3]).all(-1)
+        b, gap_bin, i, j = _temporal_pairs(
+            use, pred['camera_id'], pred['time_idx'], options.temporal_max_pairs_per_bin)
+        if not len(b):
+            continue
+        rj = rotation[b, j].transpose(-1, -2)
+        gt_rj = gt_rotation[b, j].transpose(-1, -2)
+        if component == 'rotation':
+            error = (rj @ rotation[b, i] - gt_rj @ gt_rotation[b, i]).norm(dim=(-1, -2)) / math.sqrt(2)
+            metric = 'joint_temporal_relative_rotation_chordal'
+        else:
+            # T_j^-1 T_i, as in the stereo loss. Both sides already use the
+            # same normalized scene units. No fit or baseline division here.
+            translation = (rj @ (p[b, i, :3, 3] - p[b, j, :3, 3])[..., None])[..., 0]
+            gt_translation = (gt_rj @ (g[b, i, :3, 3] - g[b, j, :3, 3])[..., None])[..., 0]
+            error = (translation - gt_translation).norm(dim=-1)
+            metric = 'joint_temporal_relative_translation_epe'
+        if not torch.isfinite(error).all():
+            raise FloatingPointError(f'nonfinite temporal relative {component} prediction on valid GT')
+        value = _mean_temporal_bins(error, b, gap_bin, len(valid))
+        total = total + weight * value
+        metrics[metric] = value
+        metrics[f'joint_temporal_{component}_pairs'] = value.new_tensor(len(b))
+    return metrics, total
+
+
+def _transform_local_points_to_camera(points, source_pose, destination_pose):
+    # Compose relative pose before applying to points to avoid large world
+    # offsets and preserve the common normalized scale used by the trainer.
+    destination_rotation = destination_pose[..., :3, :3].transpose(-1, -2)
+    relative_rotation = destination_rotation @ source_pose[..., :3, :3]
+    relative_translation = (destination_rotation
+                            @ (source_pose[..., :3, 3] - destination_pose[..., :3, 3])[..., None])[..., 0]
+    return torch.einsum('pij,pmj->pmi', relative_rotation, points) + relative_translation[:, None]
+
+
+def _pinhole_points(u, v, z, K):
+    return torch.stack(((u - K[:, 0, 2, None]) * z / K[:, 0, 0, None],
+                        (v - K[:, 1, 2, None]) * z / K[:, 1, 1, None], z), dim=-1)
+
+
+def _sample_source_pixels(valid_depth, b, i, max_pixels):
+    """Select bounded pixel IDs once per unique source, not once per pair."""
+    slots = valid_depth.shape[1]
+    sources, inverse = (b * slots + i).unique(sorted=True, return_inverse=True)
+    ids, counts = [], []
+    for source in sources.tolist():
+        valid_ids = valid_depth[source // slots, source % slots].flatten().nonzero()[:, 0]
+        count = min(len(valid_ids), max_pixels)
+        ranks = torch.arange(count, device=b.device) * len(valid_ids) // count
+        chosen = valid_ids[ranks]
+        ids.append(torch.cat((chosen, chosen[:1].expand(max_pixels - count))))
+        counts.append(count)
+    padded = torch.stack(ids)
+    counts = b.new_tensor(counts)
+    mask = torch.arange(max_pixels, device=b.device)[None] < counts[inverse, None]
+    return padded[inverse], mask
+
+
+def _temporal_relative_point_loss(pred, target, options):
+    required_pred = {'depth', 'K', 'c2w', 'camera_id', 'time_idx', 'observation_valid'}
+    if required_pred - pred.keys():
+        raise ValueError('temporal relative-point supervision needs predicted depth/K/pose and camera/time metadata')
+    pz = pred['depth'].float()
+    gz = target['depth'].to(pz.device).float().detach()
+    valid_depth = target['depth_valid'].to(pz.device).bool()
+    if pz.ndim != 4 or pz.shape != gz.shape or valid_depth.shape != gz.shape:
+        raise ValueError('temporal relative-point supervision requires a common dense depth grid')
+    pk = pred['K'].float()
+    gk = target['K'].to(pz.device).float().detach()
+    pp = pred['c2w'].float()
+    gp = target['c2w'].to(pz.device).float().detach()
+    if (pk.shape != pz.shape[:2] + (3, 3) or gk.shape != pk.shape
+            or pp.shape != pz.shape[:2] + (4, 4) or gp.shape != pp.shape):
+        raise ValueError('temporal relative-point K/pose axes must match depth')
+    pose_valid = pred['observation_valid'].bool()
+    if 'camera_valid' in target:
+        pose_valid = pose_valid & target['camera_valid'].to(pz.device).bool()
+    if 'sparse_trajectory_is_pseudo' in target:
+        pose_valid = pose_valid & ~target['sparse_trajectory_is_pseudo'].to(pz.device).bool()[:, None]
+    translation_valid = target.get('camera_translation_valid', pose_valid).to(pz.device).bool()
+    gt_camera_valid = torch.isfinite(gp).all((-1, -2))
+    valid_depth = valid_depth & torch.isfinite(gz) & (gz > 0)
+    source_has_depth = valid_depth.any(dim=(-1, -2))
+    source_has_depth &= torch.isfinite(gk).all((-1, -2))
+    source_has_depth &= (gk[..., 0, 0] > 0) & (gk[..., 1, 1] > 0)
+    pair_valid = pose_valid & translation_valid & gt_camera_valid
+    b, gap_bin, i, j = _temporal_pairs(
+        pair_valid, pred['camera_id'], pred['time_idx'], options.temporal_max_pairs_per_bin,
+        source_valid=source_has_depth)
+    if not len(b):
+        zero = pz.new_zeros(())
+        return {}, zero
+
+    ids, keep = _sample_source_pixels(valid_depth, b, i, options.temporal_relative_point_max_pixels)
+    y, x = ids // pz.shape[-1], ids % pz.shape[-1]
+    pd, gd = (z[b[:, None], i[:, None], y, x] for z in (pz, gz))
+    pk, gk = pk[b, i], gk[b, i]
+    # Index before geometry arithmetic: invalid GT cannot mask an error.
+    if (not torch.isfinite(pd).all() or (pd <= 0).any()
+            or not torch.isfinite(pk).all() or (pk[:, [0, 1], [0, 1]] <= 0).any()):
+        raise FloatingPointError('invalid predicted depth or intrinsics on temporal relative-point GT')
+    pred_relative = _transform_local_points_to_camera(_pinhole_points(x, y, pd, pk), pp[b, i], pp[b, j])
+    gt_relative = _transform_local_points_to_camera(_pinhole_points(x, y, gd, gk), gp[b, i], gp[b, j])
+    # The target recipe already normalizes depth and translation together.
+    # Keep that gauge: independent per-pair scale fitting could hide camera
+    # baseline or depth-scale regression and is not the paper's sequence fit.
+    error = (pred_relative - gt_relative).abs().sum(-1)
+    if not torch.isfinite(error).all():
+        raise FloatingPointError('nonfinite temporal relative-point prediction on valid GT')
+    mean_depth = torch.where(keep, gd, 0.).sum(-1) / keep.sum(-1)
+    weights = torch.where(keep, (mean_depth[:, None] / gd).clamp(.1, 10.), 0.)
+    pair_errors = (error * weights).sum(-1) / weights.sum(-1)
+    value = _mean_temporal_bins(pair_errors, b, gap_bin, len(pz))
+    metrics = {
+        'joint_temporal_relative_point_epe': value,
+        'joint_temporal_relative_point_pairs': value.new_tensor(len(b)),
+        'joint_temporal_relative_point_pixels': keep.sum().float(),
+    }
+    return metrics, options.temporal_relative_point_weight * value
+
+
+def _cross_camera_relative_point_loss(pred, target, options):
+    """Same-time cross-camera relative-point L1 loss with bounded inverse-depth weights.
+
+    Valid on both static and dynamic scenes because source i and destination j
+    share the same physical timestamp. Directly couples predicted depth, K and
+    cross-camera extrinsics to minimize multi-view surface spread.
+    """
+    required_pred = {'depth', 'K', 'c2w', 'camera_id', 'time_idx', 'observation_valid'}
+    if required_pred - pred.keys():
+        raise ValueError('cross-camera relative-point supervision needs predicted depth/K/pose and metadata')
+    pz = pred['depth'].float()
+    gz = target['depth'].to(pz.device).float().detach()
+    valid_depth = target['depth_valid'].to(pz.device).bool()
+    if pz.ndim != 4 or pz.shape != gz.shape or valid_depth.shape != gz.shape:
+        raise ValueError('cross-camera relative-point supervision requires a common dense depth grid')
+    pk = pred['K'].float()
+    gk = target['K'].to(pz.device).float().detach()
+    pp = pred['c2w'].float()
+    gp = target['c2w'].to(pz.device).float().detach()
+    if (pk.shape != pz.shape[:2] + (3, 3) or gk.shape != pk.shape
+            or pp.shape != pz.shape[:2] + (4, 4) or gp.shape != pp.shape):
+        raise ValueError('cross-camera relative-point K/pose axes must match depth')
+    pose_valid = pred['observation_valid'].bool()
+    if 'camera_valid' in target:
+        pose_valid = pose_valid & target['camera_valid'].to(pz.device).bool()
+    if 'sparse_trajectory_is_pseudo' in target:
+        pose_valid = pose_valid & ~target['sparse_trajectory_is_pseudo'].to(pz.device).bool()[:, None]
+    translation_valid = target.get('camera_translation_valid', pose_valid).to(pz.device).bool()
+    gt_camera_valid = torch.isfinite(gp).all((-1, -2))
+    valid_depth = valid_depth & torch.isfinite(gz) & (gz > 0)
+    source_has_depth = valid_depth.any(dim=(-1, -2))
+    source_has_depth = source_has_depth & torch.isfinite(gk).all((-1, -2))
+    source_has_depth = source_has_depth & (gk[..., 0, 0] > 0) & (gk[..., 1, 1] > 0)
+    pair_valid = pose_valid & translation_valid & gt_camera_valid
+
+    cam = pred['camera_id']
+    times = pred['time_idx']
+    pair = (pair_valid[:, :, None] & pair_valid[:, None, :]
+            & source_has_depth[:, :, None]
+            & (cam[:, :, None] != cam[:, None, :])
+            & (times[:, :, None] == times[:, None, :]))
+    b, i, j = pair.nonzero(as_tuple=True)
+    if not len(b):
+        return {}, pz.new_zeros(())
+
+    ids, keep = _sample_source_pixels(valid_depth, b, i, options.cross_camera_relative_point_max_pixels)
+    y, x = ids // pz.shape[-1], ids % pz.shape[-1]
+    pd, gd = (z[b[:, None], i[:, None], y, x] for z in (pz, gz))
+    pk_i, gk_i = pk[b, i], gk[b, i]
+    if (not torch.isfinite(pd).all() or (pd <= 0).any()
+            or not torch.isfinite(pk_i).all() or (pk_i[:, [0, 1], [0, 1]] <= 0).any()):
+        raise FloatingPointError('invalid predicted depth or intrinsics on cross-camera relative-point GT')
+    pred_relative = _transform_local_points_to_camera(_pinhole_points(x, y, pd, pk_i), pp[b, i], pp[b, j])
+    gt_relative = _transform_local_points_to_camera(_pinhole_points(x, y, gd, gk_i), gp[b, i], gp[b, j])
+    error = (pred_relative - gt_relative).abs().sum(-1)
+    if not torch.isfinite(error).all():
+        raise FloatingPointError('nonfinite cross-camera relative-point prediction on valid GT')
+    mean_depth = torch.where(keep, gd, 0.).sum(-1) / keep.sum(-1).clamp_min(1)
+    weights = torch.where(keep, (mean_depth[:, None] / gd).clamp(0.2, 5.0), 0.)
+    pair_errors = (error * weights).sum(-1) / weights.sum(-1).clamp_min(1e-6)
+    value = torch.stack([pair_errors[b == bi].mean() for bi in b.unique()]).mean()
+    metrics = {
+        'joint_cross_camera_relative_point_epe': value,
+        'joint_cross_camera_relative_point_pairs': value.new_tensor(len(b)),
+        'joint_cross_camera_relative_point_pixels': keep.sum().float(),
+    }
+    return metrics, options.cross_camera_relative_point_weight * value
 
 
 def _mean_maps(error, valid):
@@ -135,6 +431,28 @@ def joint_geometry_losses(pred,target,options):
                     te=batch_mean((pt-gt).norm(dim=-1)[known],b[known])
                     metrics.update(joint_relative_translation_epe=te,joint_translation_pairs=known.sum().float())
                     total=total+options.relative_pose_weight*te
+
+        if (options.temporal_rotation_weight or options.temporal_translation_weight) and 'c2w' in target:
+            needed = {'c2w', 'camera_id', 'time_idx', 'observation_valid'}
+            if needed - pred.keys():
+                raise ValueError('temporal relative pose needs camera/time metadata')
+            p = pred['c2w'].float()
+            g = target['c2w'].to(device).float().detach()
+            if p.shape != g.shape or p.ndim != 4 or p.shape[-2:] != (4, 4):
+                raise ValueError('temporal relative pose needs matching [B,S,4,4] c2w tensors')
+            temporal_terms, temporal_total = _temporal_pose_losses(p, g, pred, target, options)
+            metrics.update(temporal_terms)
+            total = total + temporal_total
+
+        if options.temporal_relative_point_weight and {'depth', 'depth_valid', 'K', 'c2w'} <= target.keys():
+            point_terms, point_total = _temporal_relative_point_loss(pred, target, options)
+            metrics.update(point_terms)
+            total = total + point_total
+
+        if options.cross_camera_relative_point_weight and {'depth', 'depth_valid', 'K', 'c2w'} <= target.keys():
+            cc_terms, cc_total = _cross_camera_relative_point_loss(pred, target, options)
+            metrics.update(cc_terms)
+            total = total + cc_total
 
         if (options.dynamic_displacement_weight or options.static_displacement_weight or options.diagnostics) and 'displacement' in target:
             if 'displacement_valid' not in target:raise ValueError('motion objective requires authoritative displacement validity')

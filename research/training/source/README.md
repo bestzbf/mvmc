@@ -1,6 +1,6 @@
 # MultiCamera4RC 研究训练
 
-[项目代码导航](../../../docs/project-guide.md) · [部署与续训](../README.md) · [研究权重推理](../../../docs/research-inference.md) · [基准评估](../../evaluation/README.md)
+[项目代码导航](../../../docs/project-guide.md) · [数据与 GT](../../../docs/training-data.md) · [部署与续训](../README.md) · [研究权重推理](../../../docs/research-inference.md) · [基准评估](../../evaluation/README.md)
 
 这里是 mvmc 的研究代码。Python 包为 `multicamera4rc`，包含训练、GT 加载、研究模型和配套推理。它和顶层公开推理包分别安装。冻结评估也有一套独立的 `multicamera4rc`，两套研究源码不要导入同一个进程。
 
@@ -21,9 +21,11 @@ python -m multicamera4rc adapter-demo --output outputs/research_adapter_smoke --
 
 `demo` 使用生成样本跑小模型训练和推理；`adapter-demo` 另验证原生 HDF5 适配器。两者检查执行路径，不用于衡量模型精度。部署级准入、分布式和断点回归见[训练测试指南](../tests/activation/README.md)。
 
+Ego-Exo4D 配方设置 `include_aria: true` 时加装 `aria` 扩展，运行 `python -m pip install -e './research/training/source[data,aria]'`。Syn4D 使用 `data` 扩展中的 OpenEXR 读取深度。训练环境应能同时导入 OpenEXR 和 OpenCV。
+
 ## 配置与启动
 
-[原生 Kubric 配置](multicamera4rc/configs/kubric_multicam_native.yaml)和[混合配置示例](multicamera4rc/configs/mixed_native.yaml)用来说明字段。将数据配置复制到自己的运行目录并替换机器路径，核对 split、场景清单、每源相机／时间布局与 `dense_kind`。模板不代表当前训练采样配方。
+[原生 Kubric 配置](multicamera4rc/configs/kubric_multicam_native.yaml)和[混合配置示例](multicamera4rc/configs/mixed_native.yaml)用来说明字段。将数据配置复制到自己的运行目录并替换机器路径，核对 split、场景清单、每源相机／时间布局与 `dense_kind`。混合不同时间长度或不同稠密标签配方时，使用每卡 batch 1，按需要设置 `--gradient-accumulation`。
 
 ```bash
 # 新实验：选择已确认空闲的 GPU 和新输出目录。
@@ -34,9 +36,37 @@ python -m multicamera4rc launch \
   --steps 1000 --save-every 100
 ```
 
-- 新初始化用 `--pretrained`，续训用 `--resume`；`--steps` 是总目标步数。真正续训还要恢复模型配置、Adam 状态、学习率、随机状态和采样游标。不要用裸权重冒充训练断点。
-- 实验的损失和非默认超参放在可归档的配置里。传 `--loss-config` 时，保存实际配置和哈希。已有 checkpoint 的 K/V、时间原点和 refiner 设置应以保存值为准。
-- `launch --dry-run` 用于检查命令和设备映射。共享 GPU 和生产续训需要对应的[绑定配置、运行环境与部署验证](../README.md)，不应直接用上面的新实验命令替代控制器。
+| 任务 | 参数 | 状态 |
+| --- | --- | --- |
+| 从原始 4RC 初始化 | `--pretrained` | 加载 4RC 参数，新建训练状态 |
+| 从研究权重创建独立实验 | `--initialize-native` | 读取模型配置和参数，新建优化器、随机数状态和采样游标 |
+| 原样续训 | `--resume` | 恢复模型、Adam、学习率计划、随机数状态、采样游标和本版保存的训练阶段 |
+| 修改原生采样配方后续训 | `--resume --migrate-data-config` | 保留模型、Adam 和学习率计划，显式从新数据流起点采样 |
+
+`--steps` 表示累计目标步数。`--lr-end-step` 定义学习率计划终点。延长 `--steps` 会继续使用断点中已有的学习率计划。开启新阶段时，显式指定学习率计划和需要覆盖的组学习率。直接训练支持 `--manifest`。新保存的断点记录清单哈希，变更后用 `--reset-data-cursor` 确认从新数据流起点训练。
+
+新实验选择独立的 `--output`。同目录续训从最新的完整边界继续，便于保留已有编号断点。保存的模型配置决定 decoder K/V、时间原点与 refiner。源观察数和 Q×T 预算默认继承断点。精确续训还要使用原先的每卡批量、累积步数和混合精度。损失和非默认超参数用 `--loss-config` 归档。
+
+`launch --dry-run` 查询 NVIDIA 设备并打印物理卡到 rank 的映射和实际命令。需要为生产续训绑定共享资源时，按[部署指南](../README.md)配置运行环境和准入验证。
+
+### 消融与分阶段实验
+
+`launch` 和 `train` 都支持 `--initialize-native`、`--ablation`、`--motion-only`、`--geometry-only`。选定阶段后普通 `--resume` 自动恢复该阶段冻结的参数。切换阶段时从父权重另起训练。结构选项如 `--refinement-version v2` 和 `--depth-refiner bilateral` 使用独立初始化，按需开启 `--allow-partial-native-init`。跨时刻相对位姿、点梯度和 patch matching 由各自的损失配置控制，采用同场景对照判断效果。
+
+## 固定验证
+
+`evaluate` 用于带渲染器 GT 的 Kubric、MV-Kubric 或 Syn4D。多源训练可单独提供一份固定 C×T 布局的留出配置。训练和验证的场景需物理隔离，验证读取固定相机与时间并使用原始图像外观。
+
+```bash
+python -m multicamera4rc evaluate \
+  --data-config /path/to/train_data.yaml \
+  --validation-config /path/to/heldout_renderer.yaml \
+  --checkpoints "ours=/path/to/checkpoint.pt" \
+  --plan /path/to/frozen_val_plan.json \
+  --output /path/to/new_validation --device cuda
+```
+
+新计划生成后，后续权重复用同一计划。正式基准的输入、权重和评分口径见[基准评估入口](../../evaluation/README.md)。
 
 ## 代码分工和监督
 

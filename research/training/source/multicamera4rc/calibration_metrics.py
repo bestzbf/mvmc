@@ -1,6 +1,8 @@
 """Independent camera calibration measurements; no confidence weighting."""
 import torch
 
+from .geometry import resize_intrinsics
+
 INTRINSICS_METRICS = (
     'intrinsics_fx_ratio', 'intrinsics_fy_ratio', 'intrinsics_focal_abs_rel',
     'intrinsics_log_focal_error', 'intrinsics_fov_error_degrees',
@@ -18,8 +20,7 @@ def intrinsics_metrics(prediction, target):
     p, t = prediction['K'].float(), target['K'].to(prediction['K'].device).float()
     sh, sw = prediction['depth'].shape[-2:]
     h, w = target.get('depth', prediction['depth']).shape[-2:]
-    p = p*p.new_tensor([w/sw,h/sh,1])[None,None,:,None]
-    p[..., :2, 2] += p.new_tensor([(w/sw-1)/2,(h/sh-1)/2])
+    p = resize_intrinsics(p, (sh, sw), (h, w))
     valid = torch.isfinite(t).all((-1,-2)) & (t[...,0,0]>0) & (t[...,1,1]>0)
     for data,key in ((target,'camera_valid'),(prediction,'observation_valid')):
         if key in data:

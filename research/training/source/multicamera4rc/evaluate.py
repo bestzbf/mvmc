@@ -98,6 +98,35 @@ def prepare_renderer_case(dataset, case):
     return sample
 
 
+def renderer_validation_datasets(training_config, validation_config=None):
+    train_data = read_data_config(training_config)
+    val_data = read_data_config(validation_config) if validation_config else {
+        **train_data, "sources": [{**source, "split": "val"} for source in train_data["sources"]],
+    }
+    if train_data.get("supervision") != "dense" or val_data.get("supervision") != "dense":
+        raise ValueError("renderer evaluation requires supervision: dense")
+    if any(source.get("split", "train") in ("train", "training") for source in val_data["sources"]):
+        raise ValueError("validation-config must use held-out splits")
+    # Evaluation uses fixed input observations with their original appearance.
+    val_data = {key: value for key, value in val_data.items()
+                if key not in ("augmentation", "photometric_augmentation")}
+    training = create_dataset(train_data)
+    validation = create_dataset(val_data)
+
+    def sequences(dataset, config):
+        return {(source["root"], sequence)
+                for admitted, source in zip(dataset.sources, config["sources"], strict=True)
+                for sequence, _ in admitted["pool"]}
+
+    train_sequences = sequences(training, train_data)
+    val_sequences = sequences(validation, val_data)
+    if train_sequences & val_sequences:
+        raise ValueError("validation sequences overlap training; configure a disjoint split")
+    if any(source["dense_kind"] not in ("kubric", "syn4d") for source in validation.sources):
+        raise ValueError("renderer evaluation supports Kubric/Syn4D; pass their held-out recipe via --validation-config")
+    return validation, len(train_sequences), len(val_sequences)
+
+
 def renderer_expected_observations(source, case):
     """Resolve sampling positions to physical frames before checking the model input.
 
@@ -142,6 +171,7 @@ def verify_renderer_observations(sample, case, source):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-config", required=True)
+    parser.add_argument("--validation-config", help="Separate held-out Kubric/Syn4D recipe; defaults to val splits of --data-config")
     parser.add_argument("--checkpoints", nargs="+", required=True, help="LABEL=PATH entries")
     parser.add_argument("--plan", required=True, help="Create once, then reuse exact cameras, frames and sources")
     parser.add_argument("--output", required=True)
@@ -158,27 +188,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if min(args.scenes_per_variant, args.source_count, args.cpu_threads) <= 0:
         parser.error("scene/source counts and CPU threads must be positive")
+    checkpoints = [entry.partition("=") for entry in args.checkpoints]
+    if any(not label or not separator or not path for label, separator, path in checkpoints):
+        parser.error("each checkpoint must be LABEL=PATH")
+    if len({label for label, _, _ in checkpoints}) != len(checkpoints):
+        parser.error("checkpoint labels must be unique")
     context = DistributedContext.initialize(args.device)
     try:
         torch.set_num_threads(args.cpu_threads)
-        data = read_data_config(args.data_config)
-        if data.get("supervision") != "dense":
-            raise ValueError("renderer-derived dense evaluation requires supervision: dense")
-        training = create_dataset(data)
-        train_sequences = set().union(*(set(s for s, _ in source["pool"]) for source in training.sources))
-        for source in data["sources"]:
-            source["split"] = "val"
-        dataset = create_dataset(data)
-        val_sequences = set().union(*(set(s for s, _ in source["pool"]) for source in dataset.sources))
-        if train_sequences & val_sequences:
-            raise ValueError("validation sequences overlap training; configure a disjoint split")
-        del training
+        dataset, train_count, val_count = renderer_validation_datasets(args.data_config, args.validation_config)
         plan_path = Path(args.plan)
         plan = json.loads(plan_path.read_text()) if plan_path.exists() else make_validation_plan(dataset, seed=args.seed, scenes_per_variant=args.scenes_per_variant)
         layouts = [[s["cameras"], s["num_times"]] for s in dataset.sources]
-        if plan.get("layouts") != layouts or any(c["sequence"] not in val_sequences for c in plan["cases"]):
+        if plan.get("layouts") != layouts or not plan.get("cases"):
             raise ValueError("validation plan does not match the held-out dataset/layouts")
-        if any(c['sequence'] not in dict(dataset.sources[c['layout']]['pool']) for c in plan['cases']):
+        pools = [dict(s["pool"]) for s in dataset.sources]
+        if any(not 0 <= c["layout"] < len(pools) or c["sequence"] not in pools[c["layout"]] for c in plan["cases"]):
             raise ValueError('validation sequence does not belong to its requested layout pool')
         if context.primary:
             plan_path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,14 +215,14 @@ def main(argv=None):
         result = {"stage": "running", "metrics_version": METRICS_VERSION,
                   "plan_sha256": plan_hash, "source_count": args.source_count,
                   "data_config_sha256": hashlib.sha256(Path(args.data_config).read_bytes()).hexdigest(),
-                  "train_sequences": len(train_sequences), "val_sequences": len(val_sequences),
+                  "validation_config_sha256": (hashlib.sha256(Path(args.validation_config).read_bytes()).hexdigest()
+                                               if args.validation_config else None),
+                  "train_sequences": train_count, "val_sequences": val_count,
                   "sequence_overlap": 0, "checkpoints": {}}
         dtype = resolve_amp_dtype(context.device, args.amp_dtype)
-        for entry in args.checkpoints:
-            label, path = entry.split("=", 1)
+        for label, _, path in checkpoints:
             torch.manual_seed(args.seed)
-            payload = (torch.load(path, map_location="cpu", weights_only=True, mmap=True)
-                       if Path(path).suffix != ".safetensors" else read_checkpoint(path))
+            payload = read_checkpoint(path, mmap=True)
             cfg = config_from_checkpoint(payload)
             if args.decoder_memory is not None:
                 cfg = replace(cfg, decoder_memory=args.decoder_memory)

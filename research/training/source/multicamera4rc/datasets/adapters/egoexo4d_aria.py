@@ -64,7 +64,7 @@ def append_aria(adapter, record, times, clip):
         from projectaria_tools.core import calibration
         from projectaria_tools.core.sophus import SE3
     except ImportError as exc:
-        raise ImportError("include_aria requires projectaria-tools") from exc
+        raise ImportError("include_aria requires projectaria-tools; install the research package's 'aria' extra") from exc
     params, pose, camera = _aria_metadata(adapter, record)
     height, width = clip.images[0].shape[:2]
     side = min(height, width)

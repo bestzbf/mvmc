@@ -53,6 +53,44 @@ def assert_states_equal(first, second):
             torch.testing.assert_close(value, second[name][field], rtol=0, atol=0)
 
 
+def test_motion_stage_resumes_and_protects_newer_output(recipe):
+    path, first = recipe('staged', 1, '--motion-only')
+    old_numbered = path.with_name('step_00000001.pt')
+    _, resumed = recipe('staged', 2, '--resume', str(path))
+    assert resumed['training_state']['training_stage']['motion_only']
+    assert resumed['training_state']['optimizer_updates'] == 2
+    names = set(named_states(resumed))
+    assert names and all(not n.startswith(('head.', 'cam_dec.', 'backbone.')) for n in names)
+    for name, value in first['model'].items():
+        if name.startswith(('head.', 'cam_dec.', 'backbone.')):
+            torch.testing.assert_close(value, resumed['model'][name], rtol=0, atol=0)
+    with pytest.raises(ValueError, match='output has newer checkpoints'):
+        recipe('staged', 3, '--resume', str(old_numbered))
+    assert torch.load(path, map_location='cpu', weights_only=True)['step'] == 2
+
+
+def test_launcher_forwards_opt_in_experiment_flags(tmp_path):
+    args = launch.build_parser().parse_args([
+        '--initialize-native', 'parent.pt', '--ablation', 'no_relative_time',
+        '--motion-only', '--allow-partial-native-init', '--depth-refiner', 'bilateral',
+        '--no-motion-spatial-adaln',
+    ])
+    command = launch._command(args, 'python', 'data.json', 'parent.pt', tmp_path)
+    for name in ('initialize-native', 'motion-only', 'allow-partial-native-init', 'no-motion-spatial-adaln'):
+        assert '--' + name in command
+    assert command[command.index('--ablation') + 1] == 'no_relative_time'
+    assert command[command.index('--depth-refiner') + 1] == 'bilateral'
+
+
+def test_geometry_stage_uses_geometry_from_a_motion_labelled_mixture(recipe):
+    _, checkpoint = recipe('geometry_stage', 2, '--geometry-only')
+    assert checkpoint['training_state']['optimizer_updates'] == 2
+    assert checkpoint['training_state']['training_stage']['geometry_only']
+    names = set(named_states(checkpoint))
+    assert any(name.startswith('head.') for name in names)
+    assert not any(name.startswith(('motion_decoder.', 'track_head.', 'trajectory_refiner.')) for name in names)
+
+
 def test_fresh_geometry_then_plain_resume_is_bitwise_equal_and_inherits_nondefault_warmup(recipe):
     run = recipe
     flags = ['--geometry-lr-multiplier', '2', '--geometry-lr-warmup-steps', '4',

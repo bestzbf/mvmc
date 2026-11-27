@@ -1,9 +1,11 @@
 """Supervised training entry point: python -m multicamera4rc.train --help."""
 
 import argparse
+from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import replace
+import fcntl
 import inspect
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -22,6 +24,8 @@ from .data import MultiCameraManifestDataset, collate_multicamera, select_source
 from .losses import MultiCamera4RCLoss
 from .metrics import METRICS_VERSION, dense_metrics
 from .schedule import LearningRatePlan
+from .training_options import (add_experiment_options, add_initialization_options,
+                               restore_training_stage, validate_experiment_options)
 from .training_execution_future import TrainingExecution, execution_scope, validate_resume_mode, validate_resume_identity
 from .six_rank_gate_v22 import SixRankProof
 from .metadata import build_metadata, gather_observations
@@ -202,9 +206,12 @@ class _TrainingStep(nn.Module):
     this wrapper's differentiable outputs to total loss avoids that mismatch.
     """
 
-    def __init__(self, model, criterion):
+    def __init__(self, model, criterion, *, force_geometry_only=False, distributed_device=None):
         super().__init__()
         self.model, self.criterion = model, criterion
+        self.force_geometry_only = bool(force_geometry_only)
+        self._backward_token = (nn.Parameter(torch.zeros((), device=distributed_device))
+                                if distributed_device is not None else None)
 
     def forward(self, images, camera_id, time_idx, query_time_idx, source,
                 observation_valid, targets, need_visibility, principal_canvas=None):
@@ -214,7 +221,8 @@ class _TrainingStep(nn.Module):
             # time. This asserts the contract; GT never decides model grouping.
             check_constant_intrinsics(targets['K'], camera_id,
                 observation_valid & targets.get('camera_valid', observation_valid).bool())
-        geometry_only = ("displacement_valid" in targets and not targets["displacement_valid"].any()
+        geometry_only = self.force_geometry_only or (
+                         "displacement_valid" in targets and not targets["displacement_valid"].any()
                          and not targets.get("sparse_displacement_valid", torch.zeros((), device=images.device)).any()
                          and not targets.get("sparse_trajectory_valid", torch.zeros((), device=images.device)).any()
                          and not targets.get("joint_motion_valid", torch.zeros((), device=images.device)).any()
@@ -230,13 +238,35 @@ class _TrainingStep(nn.Module):
             base = gather_observations(scene.geometry["base_points"], meta.source_index)
             identity = (meta.source_times[..., None] == meta.query_times[:, None]) & meta.source_valid[..., None]
             xyz = torch.where(identity[..., None, None, None], base[:, :, None], 0)
+            if self.force_geometry_only:
+                # The same mixture can contain dynamic and camera-only recipes.
+                # Retain the calibrated source-time base points for geometry.
+                targets = {key: value for key, value in targets.items()
+                           if key not in ("visibility", "visibility_valid", "static_mask")
+                           and (not key.startswith(("sparse_", "joint_motion_", "pseudo_motion_"))
+                                or key == "sparse_trajectory_is_pseudo")}
+                if "trajectory" in targets:
+                    valid = targets.get("trajectory_valid")
+                    same_time = identity[..., None, None]
+                    if valid is not None and valid.ndim == targets["trajectory"].ndim:
+                        same_time = same_time[..., None]
+                    targets["trajectory_valid"] = (same_time.expand(targets["trajectory"].shape[:-1])
+                                                   if valid is None else valid & same_time)
+                if "displacement" in targets:
+                    label = targets["displacement"]
+                    targets["displacement_valid"] = label.new_zeros((), dtype=torch.bool).expand(label.shape[:-1])
             prediction = dict(scene.geometry)
-            prediction.update(trajectory=xyz, displacement=torch.zeros_like(xyz),
+            prediction.update(trajectory=xyz, displacement=xyz.new_zeros(()).expand_as(xyz),
                 source_obs_idx=meta.source_index, source_valid=meta.source_valid,
                 source_time_idx=meta.source_times, query_time_idx=meta.query_times,
                 camera_id=scene.camera_id, time_idx=scene.time_idx,
                 observation_valid=scene.observation_valid,
                 output_camera_id=meta.camera_values, output_camera_valid=meta.camera_valid)
+        elif hasattr(self.model, "can_skip_encode_grad") and self.model.can_skip_encode_grad():
+            with torch.no_grad():
+                scene = self.model.encode(images, camera_id, time_idx, observation_valid,
+                                          principal_canvas=principal_canvas)
+            prediction = self.model.decode(scene, query_time_idx, source, return_visibility=need_visibility)
         else:
             prediction = self.model(images, camera_id, time_idx, query_time_idx, source,
                                     observation_valid=observation_valid,
@@ -247,12 +277,26 @@ class _TrainingStep(nn.Module):
                 terms[name] = prediction[name][prediction['source_valid']].mean()
         if "scene_scale" in targets and "trajectory_valid" in targets and "trajectory" in targets:
             terms.update(dense_metrics(prediction, targets))
-        return terms["loss"], {name: value.detach() for name, value in terms.items()}
+        loss = terms["loss"]
+        if self._backward_token is not None:
+            self._backward_token.grad = None
+            if not loss.requires_grad:
+                # Geometry-only examples can have a valid but frozen loss in
+                # a motion stage. Keep this rank in DDP without creating fake
+                # gradients on model weights or applying AdamW decay to them.
+                loss = loss + self._backward_token * 0
+        return loss, {name: value.detach() for name, value in terms.items()}
 
 
 def _optimizer_step(loss, model, optimizer, scaler, clip_grad):
-    if loss is not None:
+    if loss is not None and loss.requires_grad:
         scaler.scale(loss).backward()
+    has_grad = any(p.grad is not None for p in model.parameters())
+    if not has_grad:
+        ref = next((p for p in model.parameters()), None)
+        zero = (loss.new_zeros(()) if loss is not None
+                else (ref.new_zeros(()) if ref is not None else torch.zeros(())))
+        return zero, True
     scaler.unscale_(optimizer)
     # FP16 overflow is handled by GradScaler's standard skipped step. A hard
     # clipping error would abort before it can lower the scale. Unscaled/BF16
@@ -280,6 +324,34 @@ def _reset_absolute_time_projections(model, optimizer):
     return names
 
 
+def _reserve_output(path, resume_step, context, resources):
+    """Allow one trainer per output directory and protect resume boundaries."""
+    if not context.primary:
+        if not context.all_true(True):
+            raise RuntimeError("rank zero could not reserve the training output")
+        return
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        lock = resources.enter_context((path / ".training.lock").open("a"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"another trainer owns {path}") from error
+        numbered = [p for p in path.glob("step_*.pt") if p.stem[5:].isdigit()]
+        latest = path / "latest.pt"
+        if resume_step is None and (numbered or latest.exists()):
+            raise ValueError(f"training output already has checkpoints: {path}; choose a fresh --output")
+        if resume_step is not None:
+            if any(int(p.stem[5:]) > resume_step for p in numbered):
+                raise ValueError(f"training output has newer checkpoints: {path}; choose a fresh --output")
+            if latest.exists() and int(read_checkpoint(latest, mmap=True)["step"]) > resume_step:
+                raise ValueError(f"latest.pt is newer than the resume checkpoint: {path}; choose a fresh --output")
+    except Exception:
+        context.all_true(False)
+        raise
+    context.all_true(True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     data_input = parser.add_mutually_exclusive_group(required=True)
@@ -289,11 +361,7 @@ def main(argv=None):
     parser.add_argument("--execution-optimizations", choices=("native", "fa4_metadata_prepared_kv"), default="native",
                         help="Optional isolated execution scope; native/default leaves kernels unchanged")
     parser.add_argument("--preset", choices=("giant", "tiny"), default="giant")
-    weights = parser.add_mutually_exclusive_group()
-    weights.add_argument("--pretrained", help="Original 4RC .pth/.safetensors; requires matching giant preset")
-    weights.add_argument("--resume", help="Native model+optimizer training checkpoint")
-    weights.add_argument("--initialize-native", help="Native weights/config only; fresh optimizer, RNG and data cursor")
-    parser.add_argument("--ablation", choices=('none', 'no_camera_relation', 'no_relative_time', 'no_refiner'), default=None)
+    add_initialization_options(parser)
     parser.add_argument("--reset-data-cursor", action="store_true",
                         help="With --resume, restart sampling at epoch/batch zero for a new data configuration")
     parser.add_argument("--migrate-data-config", action="store_true",
@@ -305,9 +373,9 @@ def main(argv=None):
                         help="Local batch size per process; torchrun multiplies it by WORLD_SIZE")
     parser.add_argument("--gradient-accumulation", type=int, default=1,
                         help="Microbatches per rank per Adam update; preserves optimizer-step LR scheduling")
-    parser.add_argument("--source-count", type=int, default=2, help="0 decodes all sources")
-    parser.add_argument("--max-source-time-pairs", type=int, default=0,
-                        help="Limit decoded reference count by Q*T; 0 disables. All pixels/particles of each selected reference remain supervised")
+    parser.add_argument("--source-count", type=int, help="0 decodes all sources; resume inherits the saved count")
+    parser.add_argument("--max-source-time-pairs", type=int,
+                        help="Limit the decoded Q*T; 0 disables. Resume inherits the saved budget")
     parser.add_argument("--prefer-motion-sources", action=argparse.BooleanOptionalAction, default=None,
                         help="Prefer references with valid native pair labels; resume restores its saved policy")
     parser.add_argument("--workers", type=int, default=0)
@@ -343,8 +411,7 @@ def main(argv=None):
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--amp-dtype", choices=("auto", "bfloat16", "float16"), default="auto",
                         help="Dtype with --amp: auto prefers CUDA BF16 and uses CPU BF16")
-    parser.add_argument("--freeze-pretrained-backbone", action="store_true")
-    parser.add_argument("--freeze-geometry", action="store_true")
+    add_experiment_options(parser)
     parser.add_argument("--no-checkpointing", action="store_true")
     parser.add_argument("--decoder-memory", choices=("all_observations", "target_time"),
                         help="Explicit memory scope; resume otherwise preserves checkpoint behavior")
@@ -363,10 +430,13 @@ def main(argv=None):
     attention.add_argument("--no-query-chunking", action="store_true",
                            help="Compute whole attention queries and visibility pixels without splitting")
     args = parser.parse_args(argv)
-    if min(args.steps, args.batch_size, args.save_every, args.cpu_threads, args.gradient_accumulation) <= 0 or args.source_count < 0 or args.workers < 0 or args.max_source_time_pairs < 0:
+    if (min(args.steps, args.batch_size, args.save_every, args.cpu_threads, args.gradient_accumulation) <= 0
+            or args.workers < 0 or any(v is not None and v < 0 for v in (args.source_count, args.max_source_time_pairs))):
         parser.error("steps, batch size, save interval and threads must be positive; source count/workers nonnegative")
-    if min(args.lr, args.backbone_lr, args.clip_grad) <= 0 or args.weight_decay < 0:
-        parser.error("learning rates and clip-grad must be positive; weight-decay nonnegative")
+    if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.backbone_lr, args.refinement_lr, args.clip_grad)):
+        parser.error("learning rates and clip-grad must be finite and positive")
+    if not math.isfinite(args.weight_decay) or args.weight_decay < 0:
+        parser.error("weight-decay must be finite and nonnegative")
     if args.attention_chunk_size is not None and args.attention_chunk_size <= 0:
         parser.error("attention-chunk-size must be positive")
     if args.reset_data_cursor and not args.resume:
@@ -379,37 +449,59 @@ def main(argv=None):
         parser.error("geometry-lr-warmup-steps must be nonnegative")
     if args.override_lr and not args.resume:
         parser.error("override-lr requires --resume")
+    validate_experiment_options(parser, args)
     if args.reset_time_projections and not args.resume:
         parser.error("reset-time-projections requires --resume")
     context = DistributedContext.initialize(args.device)
     try:
-        return _train(args, context)
+        resume = read_checkpoint(args.resume, mmap=True) if args.resume else None
+        if resume is not None:
+            if "optimizer" not in resume:
+                raise ValueError("resume checkpoint has no optimizer; use --initialize-native for weights only")
+            resume_step = int(resume.get("step", 0))
+            if args.steps < resume_step:
+                raise ValueError(f"--steps is the total target and must be at least {resume_step}")
+        else:
+            resume_step = None
+        output = Path(args.output)
+        with ExitStack() as resources:
+            _reserve_output(output, resume_step, context, resources)
+            return _train(args, context, resume)
     finally:
         context.close()
 
 
 @execution_scope
-def _train(args, context):
+def _train(args, context, resume):
     device = context.device
     torch.set_num_threads(args.cpu_threads)
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     np.random.seed(args.seed)
+    data_fingerprint = manifest_fingerprint = None
     if args.data_config:
-        from .datasets.mixture import create_dataset, collate_adapter_samples
-        dataset = create_dataset(args.data_config)
+        from .datasets.mixture import create_dataset, collate_adapter_samples, read_data_config
+        data_config, data_fingerprint = read_data_config(args.data_config, with_fingerprint=True)
         collate_fn = collate_adapter_samples
     else:
         dataset = MultiCameraManifestDataset(args.manifest)
+        manifest_fingerprint = dataset.manifest_sha256
         collate_fn = collate_multicamera
-    resume = read_checkpoint(args.resume) if args.resume else None
-    initialization = read_checkpoint(args.initialize_native) if args.initialize_native else None
-    if args.ablation is not None and resume is not None:
-        raise ValueError('Change ablation only with weights-only initialization, not optimizer resume')
+    initialization = read_checkpoint(args.initialize_native, mmap=True) if args.initialize_native else None
+    if initialization is not None and (not isinstance(initialization, Mapping)
+            or initialization.get("architecture") not in (None, "multicamera4rc")):
+        raise ValueError("--initialize-native requires MultiCamera4RC weights")
     training_state = resume.get("training_state", {}) if resume is not None else {}
-    data_fingerprint = (hashlib.sha256(Path(args.data_config).read_bytes()).hexdigest()
-                        if args.data_config else None)
+    training_stage = restore_training_stage(args, training_state.get("training_stage"))
+    if args.source_count is None:
+        args.source_count = training_state.get("source_count", 2)
+    if args.max_source_time_pairs is None:
+        args.max_source_time_pairs = training_state.get("max_source_time_pairs", 0)
     saved_fingerprint = training_state.get('data_config_sha256')
+    saved_manifest = training_state.get("manifest_sha256")
+    if (saved_manifest is not None and saved_manifest != manifest_fingerprint
+            and not (args.reset_data_cursor or args.migrate_data_config)):
+        raise ValueError("training manifest changed; choose the original or use --reset-data-cursor")
     data_migration = training_state.get('data_migration')
     if args.migrate_data_config:
         if saved_fingerprint is not None and saved_fingerprint == data_fingerprint:
@@ -422,6 +514,8 @@ def _train(args, context):
                               model_optimizer_rng_lr_preserved=True)
     elif saved_fingerprint is not None and saved_fingerprint != data_fingerprint:
         raise ValueError('data configuration changed; use --migrate-data-config for an explicit new stream')
+    if args.data_config:
+        dataset = create_dataset(data_config)
     if resume is not None and not args.migrate_data_config:
         for name in ('augmentation', 'photometric_augmentation'):
             saved = training_state.get(name)
@@ -485,7 +579,11 @@ def _train(args, context):
     cfg = config_from_checkpoint(resume if resume is not None else initialization, fallback=cfg)
     if args.ablation is not None:
         cfg = replace(cfg, ablation=args.ablation)
-    for name in ('reuse_shared_computation', 'reuse_decoder_kv'):
+    for name in ('reuse_shared_computation', 'reuse_decoder_kv',
+                 'refinement_iterations', 'refinement_max_update', 'refinement_radius',
+                 'refinement_version', 'refinement_stride', 'refinement_chunk_size',
+                 'depth_refiner', 'depth_refiner_dim', 'depth_refiner_iterations',
+                 'motion_spatial_adaln', 'visibility_edge_aware'):
         if getattr(args, name) is not None:
             cfg = replace(cfg, **{name: getattr(args, name)})
     if args.no_checkpointing:
@@ -508,10 +606,15 @@ def _train(args, context):
         model = MultiCamera4RC.from_checkpoint(resume, config=cfg)
     elif initialization is not None:
         model = MultiCamera4RC(cfg)
-        model.load_state_dict(initialization['model'], strict=True)
+        if args.allow_partial_native_init:
+            from .checkpoint import load_native_partial_weights
+            init_report = load_native_partial_weights(model, initialization)
+        else:
+            init_report = model.load_4rc_weights(dict(initialization, architecture="multicamera4rc"))
         if context.primary:
             print(json.dumps({'weights_only_initialization': args.initialize_native,
-                              'parent_step': initialization.get('step'), 'ablation': cfg.ablation}), flush=True)
+                              'parent_step': initialization.get('step'), 'ablation': cfg.ablation,
+                              'partial_init_report': init_report}), flush=True)
     else:
         model = MultiCamera4RC(cfg)
         if args.pretrained:
@@ -519,6 +622,9 @@ def _train(args, context):
             if context.primary:
                 print(json.dumps({"pretrained": report}), flush=True)
     model = model.to(device).train()
+    if args.freeze_backbone:
+        model.backbone.requires_grad_(False)
+        model.backbone.eval()
     if args.freeze_pretrained_backbone:
         model.backbone.pretrained.requires_grad_(False)
         for name, parameter in model.backbone.pretrained.named_parameters():
@@ -527,6 +633,25 @@ def _train(args, context):
     if args.freeze_geometry:
         model.head.requires_grad_(False)
         model.cam_dec.requires_grad_(False)
+        if model.depth_refiner is not None:
+            model.depth_refiner.requires_grad_(False)
+    if args.motion_only:
+        model.backbone.requires_grad_(False)
+        model.head.requires_grad_(False)
+        model.cam_dec.requires_grad_(False)
+        model.backbone.eval()
+        model.head.eval()
+        model.cam_dec.eval()
+        if model.depth_refiner is not None:
+            model.depth_refiner.requires_grad_(False)
+            model.depth_refiner.eval()
+    if args.geometry_only:
+        for mod in (model.motion_decoder, model.track_head, model.frame_embedding,
+                    model.target_projection, model.delta_projection, model.visibility_head,
+                    model.trajectory_refiner):
+            if mod is not None:
+                mod.requires_grad_(False)
+                mod.eval()
     model.enforce_ablation()
     from .optim import optimizer_groups, load_optimizer_state
     geometry_options = training_state.get('geometry_lr_options')
@@ -547,8 +672,6 @@ def _train(args, context):
     optimizer_migration = None
     old_group_names = [g.get('name') for g in optimizer.param_groups]
     if resume is not None:
-        if "optimizer" not in resume:
-            raise ValueError("resume checkpoint has no optimizer; use --pretrained for weights-only initialization")
         old_group_names = [g.get('name') for g in resume['optimizer']['param_groups']]
         optimizer_migration = load_optimizer_state(optimizer, resume['optimizer'], model,
                                                    model_state=resume.get('model'), allow_legacy=True)
@@ -575,6 +698,13 @@ def _train(args, context):
                 "layouts": s.get("layouts", []), "weight": dataset.weights[i],
                 "sampling_fraction": dataset.weights[i]/sum(dataset.weights)} for i, s in enumerate(dataset.sources)]}}), flush=True)
     criterion, loss_profile = _criterion(args, dense_supervision, training_state)
+    if model.trajectory_refiner is not None:
+        if criterion.patch_matching_options is not None and criterion.patch_matching_options.weight > 0:
+            model.trajectory_refiner.return_matching_evidence = True
+        if criterion.refinement_iteration_weight > 0:
+            model.trajectory_refiner.return_iterations = True
+    if criterion.coarse_trajectory_weight > 0:
+        model.return_coarse_trajectory = True
     explicit_lr_phase = args.override_lr or any(v is not None for v in
         (args.lr_schedule, args.warmup_steps, args.min_lr_ratio, args.warmup_start_ratio, args.lr_end_step))
     if not explicit_lr_phase and "lr_plan" in training_state:
@@ -631,7 +761,8 @@ def _train(args, context):
     scaler = torch.amp.GradScaler("cuda", enabled=amp and device.type == "cuda" and amp_dtype == torch.float16)
     if resume is not None and scaler.is_enabled() and resume.get("grad_scaler"):
         scaler.load_state_dict(resume["grad_scaler"])
-    training_step = _TrainingStep(model, criterion)
+    training_step = _TrainingStep(model, criterion, force_geometry_only=args.geometry_only,
+                                  distributed_device=device if context.distributed else None)
     if context.distributed:
         # Newer PyTorch renamed this option. Retain 2.5 compatibility without
         # triggering its replacement's deprecation warning on newer releases.
@@ -648,7 +779,6 @@ def _train(args, context):
         torch.cuda.manual_seed(training_seed + context.rank)
     context.initialize_data_sync()
     output = Path(args.output)
-    output.mkdir(parents=True, exist_ok=True)
     same_layout = (training_state.get("world_size", context.world_size) == context.world_size
                    and training_state.get("batch_size", args.batch_size) == args.batch_size)
     data_epoch, batches_consumed = _resume_data_cursor(
@@ -687,6 +817,7 @@ def _train(args, context):
             save_checkpoint(path, model, optimizer, step=step,
                             grad_scaler=scaler.state_dict(), rank_rng=rng,
                             training_state={"execution_optimizations": execution.checkpoint_metadata(),
+                                            "training_stage": training_stage,
                                             "weights_only_initialization": ({"path": str(args.initialize_native),
                                                 "parent_step": initialization.get('step'),
                                                 "ablation": cfg.ablation,
@@ -714,6 +845,7 @@ def _train(args, context):
                                             "augmentation": getattr(dataset, "augmentation", None),
                                             "photometric_augmentation": getattr(dataset, "photometric_augmentation", None),
                                             "data_config_sha256": data_fingerprint,
+                                            "manifest_sha256": manifest_fingerprint,
                                             "data_migration": data_migration,
                                             "geometry_lr_options": geometry_options,
                                              "loss_weights": criterion.weights,
@@ -796,13 +928,18 @@ def _train(args, context):
                 # retaining DDP's ordinary reductions handles these transitions.
                 # Gradients already accumulated are identical across ranks, so
                 # averaging them again leaves their contribution unchanged.
-                scaler.scale(loss/args.gradient_accumulation).backward()
+                if loss.requires_grad:
+                    scaler.scale(loss/args.gradient_accumulation).backward()
             batches_consumed = batch_index + 1
             timer.mark('backward_optimizer')
             averaged = aggregate_metrics(context, metrics)
             rank_batch = dict(dataset=batch.get("dataset_name", []), clip_id=batch.get("clip_id", []),
                 input_hw=list(batch["images"].shape[-2:]), observations=int(batch["observation_valid"].sum()),
                 times=batch["query_time_idx"].shape[1], decoded_sources=source.shape[1])
+            if "effective_supervision" in batch:
+                rank_batch["effective_supervision"] = batch["effective_supervision"]
+            if "effective_supervision" in batch:
+                rank_batch["effective_supervision"] = batch["effective_supervision"]
             if 'sample_index' in batch:
                 rank_batch['sample_index'] = batch['sample_index']
             if args.profile_step_timing:
@@ -827,10 +964,13 @@ def _train(args, context):
             local_metrics = {k: v.detach() for k, v in metrics.items()
                              if k in local_keys or k.startswith(("intrinsics_", "cross_camera_3d", "query_pair_", "joint_", "kinoptic_"))
                              or k in ("camera_log_focal", "camera_principal_normalized")}
-            # One device-to-host copy, rather than a blocking scalar copy for
-            # each diagnostic. No metric is removed or sampled less often.
-            rank_batch['metrics'] = dict(zip(local_metrics,
-                torch.stack(list(local_metrics.values())).cpu().tolist())) if local_metrics else {}
+            # Keep diagnostics strict JSON even when an optional metric
+            # overflows. The forward check above still rejects nonfinite loss.
+            values = torch.stack(list(local_metrics.values())).cpu().tolist() if local_metrics else []
+            rank_batch["metrics"] = {key: value for key, value in zip(local_metrics, values) if math.isfinite(value)}
+            nonfinite = sorted(set(local_metrics) - rank_batch["metrics"].keys())
+            if nonfinite:
+                rank_batch["nonfinite_metrics"] = nonfinite
             if "augmentation" in batch:
                 rank_batch["augmentation"] = batch["augmentation"]
             if "scene_scale" in targets:
@@ -861,7 +1001,8 @@ def _train(args, context):
             execution.finish_update()
             six_rank_proof.after_update(step_before=step, skipped=skipped, norm=norm, execution=execution,
                 targets=targets, need_visibility=need_visibility, source_count=source.shape[1])
-            averaged['grad_norm'] = float(norm.detach())
+            grad_norm = float(norm.detach())
+            averaged["grad_norm"] = grad_norm if math.isfinite(grad_norm) else None
             optimizer_updates += int(not skipped)
             step += 1
             step_timing = timer.finish()

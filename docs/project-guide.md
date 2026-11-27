@@ -10,7 +10,9 @@
 | 用不含 refiner 的 checkpoint 推理 | `mvmc infer` / [轻量推理指南](inference.md) | 兼容权重 + RGB manifest |
 | 浏览单目、多视角或多相机视频的输出 | `mvmc visualize` / [可视化指南](visualization.md) | 不含 refiner 的兼容权重，或用 `--demo` 验证流程 |
 | 新训练、续训或调试 GT | `python -m multicamera4rc launch` / [训练入口](../research/training/source/README.md) | 数据配置、损失配置 + 初始化权重或完整断点 |
+| 核对训练数据和监督 | [数据与 GT](training-data.md) | 逐源配方、掩码、坐标系和缩放规则 |
 | 用研究训练权重推理 | `python -m multicamera4rc prepare-inference` → `infer` → `export` / [研究推理指南](research-inference.md) | 与训练 checkpoint 匹配的源码和配置；保留 refiner |
+| 做训练侧固定场景验证 | `python -m multicamera4rc evaluate` / [训练侧评估](../research/training/source/README.md#固定验证) | 不相交的 Kubric 或 Syn4D 场景清单与固定评估计划 |
 | 复算正式指标 | [冻结模型](../research/frozen_134400/README.md) + [评估队列](../research/evaluation/README.md) | 绑定的模型源码、checkpoint、固定输入清单、评分协议和外部方法环境 |
 
 ## 仓库结构
@@ -32,7 +34,7 @@
 2. [`datasets/mixture.py`](../research/training/source/multicamera4rc/datasets/mixture.py) 根据数据配置选择数据源、片段与相机布局；[`datasets/adapters/`](../research/training/source/multicamera4rc/datasets/adapters) 负责解码原始文件与读标注。同一数据集可以有不同监督配方。
 3. [`datasets/bridge.py`](../research/training/source/multicamera4rc/datasets/bridge.py) 统一帧轴、图像像素和相机坐标；[`dense.py`](../research/training/source/multicamera4rc/datasets/dense.py)、[`partial_dense.py`](../research/training/source/multicamera4rc/datasets/partial_dense.py)、[`camera_only.py`](../research/training/source/multicamera4rc/datasets/camera_only.py) 和其他监督模块生成最终标签及掩码。原始文件有字段，只代表标签可能可用；有效掩码决定哪些位置进入损失。
 4. [`model.py`](../research/training/source/multicamera4rc/model.py) 预测几何和运动，按保存的配置启用 [`refinement.py`](../research/training/source/multicamera4rc/refinement.py)。[`losses.py`](../research/training/source/multicamera4rc/losses.py) 分开处理深度、相机、稠密和稀疏轨迹、可见性；[`optim.py`](../research/training/source/multicamera4rc/optim.py) 与 [`schedule.py`](../research/training/source/multicamera4rc/schedule.py) 管理参数组与学习率。
-5. 训练输出包括完整检查点和 `latest.pt`；使用 [`checkpoint.py`](../research/training/source/multicamera4rc/checkpoint.py) 保存／读取。生产续训还依赖实际数据与损失配置、优化器状态、学习率计划、随机状态、采样进度和绑定环境。训练目标步数与学习率计划终点是两项配置。
+5. [`checkpoint.py`](../research/training/source/multicamera4rc/checkpoint.py)保存完整检查点和 `latest.pt`。用 `--resume` 恢复完整状态，用 `--initialize-native` 从已有权重开始独立实验。训练目标步数与学习率计划终点分别配置。
 
 ## 推理：从 RGB 到轨迹
 
