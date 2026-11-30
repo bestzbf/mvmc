@@ -246,6 +246,8 @@ class MultiCamera4RCLoss(nn.Module):
         reprojection = asdict(self.reprojection_options) if self.reprojection_options is not None else None
         if reprojection is not None and not reprojection["stereo_certified_weight"]:
             del reprojection["stereo_certified_weight"]
+        if reprojection is not None and not reprojection["image_track_weight"]:
+            del reprojection["image_track_weight"]
         return dict(weights=dict(self.weights), confidence_alpha=self.confidence_alpha,
                     regression_norm=self.regression_norm, foreground_weight=self.foreground_weight,
                     visibility_projection_mask=self.visibility_projection_mask,
@@ -1030,11 +1032,15 @@ class MultiCamera4RCLoss(nn.Module):
 
         sparse_terms = {}
         if self.reprojection_options is not None:
-            from .reprojection import reprojection_losses
+            from .reprojection import image_track_reprojection_losses, reprojection_losses
             reprojection_terms, reprojection_total = reprojection_losses(pred, target, self.reprojection_options)
             terms.update(reprojection_terms)
             total = total + reprojection_total
             supervised = supervised or bool(reprojection_terms)
+            image_terms, image_total = image_track_reprojection_losses(pred, target, self.reprojection_options)
+            terms.update(image_terms)
+            total = total + image_total
+            supervised = supervised or bool(image_terms)
         if "sparse_queries" in target:
             sparse_terms, sparse_total, sparse_confidence, sparse_supervised = self._sparse_losses(pred, target, zero)
             total = total + sparse_total

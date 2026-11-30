@@ -26,6 +26,7 @@ _ADAPTERS: dict[str, tuple[str, str]] = {
     "mv_kubric": ("mv_kubric", "MVKubricAdapter"),
     "panoptic": ("panoptic", "PanopticAdapter"),
     "panoptic_kinoptic": ("panoptic_kinoptic", "PanopticKinopticAdapter"),
+    "panoptic_tracks": ("panoptic_tracks", "PanopticTracksAdapter"),
     "kinoptic_human": ("kinoptic_human", "KinopticHumanAdapter"),
     "mugen_h5": ("mugen_h5", "MugenH5Adapter"),
     "mvssynth": ("mvssynth", "MVSSynthAdapter"),

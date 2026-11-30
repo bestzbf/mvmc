@@ -45,7 +45,7 @@ python -m multicamera4rc launch \
 
 `--steps` 表示累计目标步数。`--lr-end-step` 定义学习率计划终点。延长 `--steps` 会继续使用断点中已有的学习率计划。开启新阶段时，显式指定学习率计划和需要覆盖的组学习率。直接训练支持 `--manifest`。新保存的断点记录清单哈希，变更后用 `--reset-data-cursor` 确认从新数据流起点训练。
 
-新实验选择独立的 `--output`。同目录续训从最新的完整边界继续，便于保留已有编号断点。保存的模型配置决定 decoder K/V、时间原点与 refiner。源观察数和 Q×T 预算默认继承断点。精确续训还要使用原先的每卡批量、累积步数和混合精度。损失和非默认超参数用 `--loss-config` 归档。
+新实验选择独立的 `--output`。同目录续训从最新的完整检查点继续。保存的模型配置决定 decoder K/V、时间原点与 refiner。普通 `--resume` 会继承源观察数、Q×T 预算、每卡批量、梯度累积步数和训练精度。旧断点缺少相应元数据时，批量与累积各默认 1，训练精度默认为 FP32。显式传入 `--batch-size`、`--gradient-accumulation` 或 `--amp` / `--no-amp` 可调整这些选项。要复现连续训练，请使用相同的卡数和数据配方。`--steps` 表示目标总步数。损失配方用 `--loss-config` 归档。
 
 `launch --dry-run` 查询 NVIDIA 设备并打印物理卡到 rank 的映射和实际命令。需要为生产续训绑定共享资源时，按[部署指南](../README.md)配置运行环境和准入验证。
 
@@ -75,6 +75,8 @@ python -m multicamera4rc evaluate \
 | 启动、单步逻辑、参数组 | [launch.py](multicamera4rc/launch.py)、[train.py](multicamera4rc/train.py)、[optim.py](multicamera4rc/optim.py)、[schedule.py](multicamera4rc/schedule.py) |
 | 数据如何选入 | [mixture.py](multicamera4rc/datasets/mixture.py)、[registry.py](multicamera4rc/datasets/registry.py)、[adapters/](multicamera4rc/datasets/adapters) |
 | RGB、标定和标签如何对齐 | [bridge.py](multicamera4rc/datasets/bridge.py)、[augmentation.py](multicamera4rc/datasets/augmentation.py) |
+| 2D 轨迹的起点、终点和有效掩码 | [image_tracks.py](multicamera4rc/datasets/image_tracks.py)、[Panoptic 轨迹适配器](multicamera4rc/datasets/adapters/panoptic_tracks.py)、[端点回归测试](tests/multicamera4rc/test_image_track_endpoints.py) |
+| 3D 运动投影到标注像素的损失和梯度 | [reprojection.py](multicamera4rc/reprojection.py)、[重投影回归测试](tests/multicamera4rc/test_image_track_reprojection.py) |
 | 哪些标签进入 loss | [dense.py](multicamera4rc/datasets/dense.py)、[partial_dense.py](multicamera4rc/datasets/partial_dense.py)、[camera_only.py](multicamera4rc/datasets/camera_only.py)、[kinoptic_human.py](multicamera4rc/datasets/kinoptic_human.py)、[losses.py](multicamera4rc/losses.py) |
 | 模型、可见性和 refiner | [model.py](multicamera4rc/model.py)、[motion.py](multicamera4rc/motion.py)、[refinement.py](multicamera4rc/refinement.py)、[visibility.py](multicamera4rc/visibility.py) |
 | 保存、恢复和推理 | [checkpoint.py](multicamera4rc/checkpoint.py)、[prepare_inference.py](multicamera4rc/prepare_inference.py)、[infer.py](multicamera4rc/infer.py)、[export.py](multicamera4rc/export.py) |

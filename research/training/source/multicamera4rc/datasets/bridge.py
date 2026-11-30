@@ -121,6 +121,8 @@ def _resize_geometry(clip, slots, image_size, K, metadata, image_mode):
             sx = sy = 1.0
         else:
             resized = F.interpolate(image[None], size=(content_h, content_w), mode="bilinear", align_corners=False)[0]
+            # FP32 interpolation can put a white pixel one ULP above 1.
+            resized.clamp_(0, 1)
             images.append(F.pad(resized, (0, W-content_w, 0, H-content_h)))
             sx, sy = content_w / width, content_h / height
         # Map integer array centers through align_corners=False resize.

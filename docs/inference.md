@@ -27,9 +27,9 @@
 mvmc infer --manifest observations.json --checkpoint model.pt --output outputs/prediction --source-obs 0 2 --query-times 0 5 --device cuda --amp --amp-dtype bfloat16 --no-query-chunking
 ```
 
-`source_obs` 是展平后的输入下标，`query_times` 是帧标签。每个请求时刻至少需要一张有效输入图。不传这两个参数时返回所有源观察和所有输入时刻。`--no-visibility` 可省略可见性分支。
+`--source-obs` 指观察列表下标，`--query-times` 指帧标签。每个片段也可在清单中用 `source_obs_idx` 和 `query_time_idx` 指定源观察和目标时刻。命令行参数优先。两处都省略时，模型使用全部源观察和所有有效输入时刻。每个请求时刻至少需要一张有效输入图。`--no-visibility` 可省略可见性分支。
 
-结果保存为 CPU 张量：`inference.json` 记录运行配置，`clip_000000.pt` 等文件保留 `clip_id` 与预测字段。完整形状见 [模型结构](architecture.md)。输出的世界尺度沿用 checkpoint 约定。
+每次运行使用一个新的预测目录。`clip_000000.pt` 等文件保存 CPU 张量、`clip_id` 与预测字段。`inference.json` 记录运行配置，全部片段写完后将 `stage` 更新为 `complete`，并在 `prediction_files` 中列出本次结果。中断后可用新的 `--output` 目录重跑。输出的世界尺度沿用 checkpoint 约定。详见[模型结构](architecture.md)。
 
 ## Checkpoint 与接口
 

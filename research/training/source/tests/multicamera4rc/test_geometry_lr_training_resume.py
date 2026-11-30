@@ -23,7 +23,7 @@ def recipe(tmp_path, monkeypatch):
     values['epoch_size'] = 12
     config.write_text(json.dumps(values))
     base = ['--data-config', str(config), '--preset', 'tiny', '--device', 'cpu',
-            '--cpu-threads', '1', '--source-count', '1', '--batch-size', '1',
+            '--cpu-threads', '1', '--source-count', '1',
             '--save-every', '1', '--seed', '71', '--no-checkpointing']
 
     def run(name, steps, *extra):
@@ -67,6 +67,78 @@ def test_motion_stage_resumes_and_protects_newer_output(recipe):
     with pytest.raises(ValueError, match='output has newer checkpoints'):
         recipe('staged', 3, '--resume', str(old_numbered))
     assert torch.load(path, map_location='cpu', weights_only=True)['step'] == 2
+
+
+def test_plain_resume_preserves_microbatch_layout_and_update(recipe):
+    # Six batches per epoch; the second update spans two epochs.
+    layout = ['--batch-size', '2', '--gradient-accumulation', '4', '--amp', '--amp-dtype', 'bfloat16']
+    _, continuous = recipe('continuous', 2, *layout)
+    first, _ = recipe('split', 1, *layout)
+    _, resumed = recipe('split', 2, '--resume', str(first))
+    assert continuous['training_state']['data_epoch'] == 1
+    for field in ('batch_size', 'gradient_accumulation', 'amp_dtype', 'data_epoch', 'batches_consumed', 'optimizer_updates'):
+        assert resumed['training_state'][field] == continuous['training_state'][field], field
+    assert_states_equal(named_states(continuous), named_states(resumed))
+    for name, value in continuous['model'].items():
+        torch.testing.assert_close(resumed['model'][name], value, rtol=0, atol=0)
+
+
+def test_final_update_saves_without_reading_next_clip(recipe, monkeypatch):
+    from multicamera4rc.datasets.mixture import MultiCameraAdapterDataset
+
+    reads = []
+    original = MultiCameraAdapterDataset.__getitem__
+
+    def read(self, index):
+        reads.append(index)
+        if len(reads) > 2:
+            raise AssertionError('fetched an unused sample after the requested update')
+        return original(self, index)
+
+    monkeypatch.setattr(MultiCameraAdapterDataset, '__getitem__', read)
+    path, saved = recipe('bounded', 1, '--gradient-accumulation', '2')
+    assert path.is_file() and saved['training_state']['batches_consumed'] == len(reads) == 2
+
+
+def test_mid_epoch_sampler_change_requires_a_fresh_cursor():
+    state = dict(world_size=1, batch_size=1, dataset_size=8, data_epoch=2,
+                 batches_consumed=3, sampler_kind='random_v1')
+    with pytest.raises(ValueError, match='sampler order changed'):
+        train._resume_data_cursor(state, 19, 8, 1, 1, sampler_kind='distributed_v1')
+    assert train._resume_data_cursor(state, 19, 8, 1, 1, reset=True, sampler_kind='distributed_v1') == (0, 0)
+    state['batches_consumed'] = 4
+    assert train._resume_data_cursor(state, 20, 8, 1, 2, sampler_kind='random_v1') == (2, 2)
+
+
+def test_legacy_cursor_counts_accumulated_microbatches():
+    state = dict(world_size=1, batch_size=1, gradient_accumulation=3)
+    assert train._resume_data_cursor(state, 3, 8, 1, 1, sampler_kind='distributed_v1') == (1, 1)
+
+
+def test_launcher_passes_only_explicit_resume_layout(tmp_path):
+    parser = launch.build_parser()
+    base = ['--resume', 'parent.pt']
+    inherited = launch._command(parser.parse_args(base), 'python', 'data.json', 'parent.pt', tmp_path)
+    assert '--batch-size' not in inherited and '--gradient-accumulation' not in inherited
+    args = parser.parse_args(base + ['--batch-size', '2', '--gradient-accumulation', '3'])
+    explicit = launch._command(args, 'python', 'data.json', 'parent.pt', tmp_path)
+    assert explicit[explicit.index('--batch-size') + 1] == '2'
+    assert explicit[explicit.index('--gradient-accumulation') + 1] == '3'
+
+
+def test_launcher_preserves_resume_precision_by_default(tmp_path):
+    parser = launch.build_parser()
+    base = ['--resume', 'parent.pt']
+    command = launch._command(parser.parse_args(base), 'python', 'data.json', 'parent.pt', tmp_path)
+    assert not {'--amp', '--no-amp', '--amp-dtype'}.intersection(command)
+
+    args = parser.parse_args(base + ['--amp-dtype', 'float16'])
+    command = launch._command(args, 'python', 'data.json', 'parent.pt', tmp_path)
+    assert '--amp' in command and command[command.index('--amp-dtype') + 1] == 'float16'
+
+    args = parser.parse_args(base + ['--no-amp'])
+    command = launch._command(args, 'python', 'data.json', 'parent.pt', tmp_path)
+    assert '--no-amp' in command and '--amp' not in command
 
 
 def test_launcher_forwards_opt_in_experiment_flags(tmp_path):

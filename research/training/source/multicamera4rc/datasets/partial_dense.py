@@ -40,7 +40,7 @@ def _flow16(path):
     return np.stack((a[:, :w], a[:, w:]), -1)
 
 
-def replica_pairs(clip):
+def replica_pairs(clip, *, image_tracks=None, image_track_limit=0):
     import cv2
     base = Path(clip.metadata["sequence_dir"])
     sequence = base.name
@@ -104,8 +104,11 @@ def replica_pairs(clip):
             # Native half precision is coarser for large flow. A relative
             # tolerance is used in addition to one pixel for cycle consistency.
             cycle = np.linalg.norm(composition, axis=-1) <= 1.+.01*np.linalg.norm(flow, axis=-1)
-            valid = (m > 0) & (sample((b > 0).astype(np.uint8), coords, True) > 0)
-            valid &= inside & safe[s] & (sample(safe[t].astype(np.uint8), coords, True) > 0) & (z > 0) & np.isfinite(z) & cycle
+            visible = (m > 0) & (sample((b > 0).astype(np.uint8), coords, True) > 0) & inside & cycle
+            if image_tracks is not None:
+                from .image_tracks import dense_endpoint
+                image_tracks.append(dense_endpoint(s, t, coords, visible, image_track_limit))
+            valid = visible & safe[s] & (sample(safe[t].astype(np.uint8), coords, True) > 0) & (z > 0) & np.isfinite(z)
             delta = _world(coords, z, K[t], E[t], convention) - world0
             valid &= np.isfinite(delta).all(-1)
             row.append((t, np.where(valid[..., None], delta, 0).astype(np.float32), valid))
@@ -113,7 +116,7 @@ def replica_pairs(clip):
     return result
 
 
-def vkitti_pairs(clip, adapter):
+def vkitti_pairs(clip, adapter, *, image_tracks=None, image_track_limit=0):
     import cv2
     frames = clip.metadata["frame_indices"]
     cameras = clip.metadata.get("camera_names", [adapter.camera]*len(frames)) if hasattr(adapter, "camera") else clip.metadata["camera_names"]
@@ -154,6 +157,14 @@ def vkitti_pairs(clip, adapter):
             projected_uv = projection[..., :2]/np.maximum(projection[..., 2:], 1e-8)
             flow_uv = uv+(2.*optical[..., 2:0:-1].astype(np.float64)/65535.-1.)*np.array([w-1, h-1])
             valid &= (cam1[..., 2] > 0) & (np.linalg.norm(projected_uv-flow_uv, axis=-1) <= 1.5)
+            if image_tracks is not None:
+                from .image_tracks import dense_endpoint
+                inside = ((flow_uv >= 0) & (flow_uv <= [w - 1, h - 1])).all(-1)
+                x, y = np.rint(np.where(inside[..., None], flow_uv, 0)).astype(np.int64).transpose(2, 0, 1)
+                target_depth = np.asarray(clip.depths[t])[y, x]
+                visible = inside & valid & (target_depth > 0)
+                visible &= np.abs(target_depth - cam1[..., 2]) <= 0.05 + 0.01 * target_depth
+                image_tracks.append(dense_endpoint(s, t, flow_uv, visible, image_track_limit))
             # No target-depth visibility test: native scene flow also labels
             # valid endpoints which are occluded or outside the target image.
             row.append((t, np.where(valid[..., None], delta, 0).astype(np.float32), valid))
@@ -161,7 +172,8 @@ def vkitti_pairs(clip, adapter):
     return result
 
 
-def attach_partial_dense_recipe(clip, sample, *, kind, image_mode, adapter=None):
+def attach_partial_dense_recipe(clip, sample, *, kind, image_mode, adapter=None,
+                                image_tracks=None, image_track_limit=0):
     from .bridge import _content_size
     if kind not in ("geometry", "geometry_tracks", "replica_flow", "vkitti_scene_flow", "pointodyssey_tracks"):
         raise ValueError(f"unsupported dense partial task: {kind}")
@@ -180,7 +192,8 @@ def attach_partial_dense_recipe(clip, sample, *, kind, image_mode, adapter=None)
     metadata = getattr(clip, "metadata", None) or {}
     replica_right = kind == "replica_flow" and metadata.get("camera_name") == "right"
     if kind not in ("geometry", "geometry_tracks", "pointodyssey_tracks"):
-        pairs = replica_pairs(clip) if kind == "replica_flow" else vkitti_pairs(clip, adapter)
+        pair_options = {} if image_tracks is None else dict(image_tracks=image_tracks, image_track_limit=image_track_limit)
+        pairs = replica_pairs(clip, **pair_options) if kind == "replica_flow" else vkitti_pairs(clip, adapter, **pair_options)
         valid_slot = metadata.get("valid_slot")
         ref_slot = int(np.flatnonzero(np.asarray(valid_slot, dtype=bool))[0]) if valid_slot is not None else 0
         E = np.asarray(clip.extrinsics[ref_slot], np.float64)

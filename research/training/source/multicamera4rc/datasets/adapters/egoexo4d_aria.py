@@ -121,6 +121,10 @@ def append_aria(adapter, record, times, clip):
         for name in ("trajs_2d", "valids", "visibs", "visibility_valids"):
             values = getattr(clip, name)
             setattr(clip, name, np.concatenate([values, np.zeros_like(values[:len(times)])]))
+    for name in ("image_track_pixels", "image_track_visible"):
+        if name in clip.metadata:
+            values = clip.metadata[name]
+            clip.metadata[name] = np.concatenate([values, np.zeros_like(values[:len(times)])])
     clip.metadata["selected_cameras"].append(camera)
     clip.metadata["slot_camera"] = np.repeat(np.arange(count+1), len(times))
     clip.metadata["time_idx"] = times * (count+1)

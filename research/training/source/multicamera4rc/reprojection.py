@@ -17,7 +17,8 @@ from .query_pair import QueryPairOptions, _project, _visible
 _GEOMETRY_METRICS = tuple('joint_reprojection_' + name for name in (
     'loss', 'pixels', 'views', 'epe_px', 'behind_fraction', 'dense_pixels', 'sparse_pixels'))
 _STEREO_METRICS = tuple('joint_reprojection_stereo_' + name for name in ('loss', 'pixels', 'epe_px'))
-REPROJECTION_METRICS = _GEOMETRY_METRICS + _STEREO_METRICS
+_IMAGE_TRACK_METRICS = tuple('image_track_' + name for name in ('loss', 'pixels', 'epe_px', 'behind_fraction'))
+REPROJECTION_METRICS = _GEOMETRY_METRICS + _STEREO_METRICS + _IMAGE_TRACK_METRICS
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class ReprojectionOptions:
     max_points_per_view: int = 2048
     minimum_depth_ratio: float = .05
     stereo_certified_weight: float = 0.
+    image_track_weight: float = 0.
 
     def __post_init__(self):
         if isinstance(self.weight, bool) or not math.isfinite(self.weight) or self.weight < 0:
@@ -41,6 +43,9 @@ class ReprojectionOptions:
         if (isinstance(self.stereo_certified_weight, bool) or not math.isfinite(self.stereo_certified_weight)
                 or self.stereo_certified_weight < 0):
             raise ValueError('certified stereo reprojection weight must be finite and nonnegative')
+        if (isinstance(self.image_track_weight, bool) or not math.isfinite(self.image_track_weight)
+                or self.image_track_weight < 0):
+            raise ValueError('image track reprojection weight must be finite and nonnegative')
 
 
 def _robust_projection(points, uv, gz, k, c, canvas, options):
@@ -55,6 +60,81 @@ def _robust_projection(points, uv, gz, k, c, canvas, options):
     return robust.mean() + positive_penalty.mean(), error.norm(dim=-1).mean().detach(), (
         pc[:, 2] <= 0
     ).float().mean().detach()
+
+
+def image_track_reprojection_losses(pred, target, options):
+    """Project predicted displacement plus a fixed source anchor to measured 2D endpoints."""
+    zero = pred['trajectory'].new_zeros((), dtype=torch.float32)
+    if not options.image_track_weight or 'image_track_valid' not in target:
+        return {}, zero
+    valid = target['image_track_valid'].bool()
+    if not valid.any():
+        return {}, zero
+
+    from .geometry import resize_intrinsics
+    from .tasks import rescale_queries_to_prediction, sample_tracks, target_canvas_hw
+
+    pred_hw = pred['trajectory'].shape[-3:-1]
+    target_h, target_w = target_canvas_hw(target, pred_hw)
+    canvas = zero.new_tensor((target_w, target_h))
+    # Inactive padding has no coordinate contract. Give it an unselected
+    # source before the sparse sampler validates the active coordinates.
+    queries = torch.where(valid[..., None], target['image_track_queries'].float(), -1.)
+    queries, valid = rescale_queries_to_prediction(queries, pred_hw, target, valid)
+    # Only these tensors participate in sparse sampling. Dense visibility and
+    # confidence are not supervision or selection criteria for measured UV.
+    keys = ('displacement', 'motion_confidence', 'source_obs_idx', 'source_valid',
+            'source_time_idx', 'query_time_idx')
+    prediction = {key: pred[key] for key in keys}
+    prediction['trajectory'] = pred['trajectory'].detach()
+    with torch.autocast(device_type=zero.device.type, enabled=False):
+        tracks = sample_tracks(prediction, queries, strict=False)
+        source = queries[..., 0].long()
+        endpoint = target['image_track_obs'].long()
+        uv = target['image_track_uv'].detach().float()
+        observed = pred['observation_valid'].bool()
+        if ((endpoint < 0) | (endpoint >= observed.shape[1])).logical_and(valid).any():
+            raise ValueError('an active image correspondence refers to an invalid target observation')
+        timeline = pred['query_time_idx']
+        cameras = pred['c2w'].detach().float()
+        intrinsics = resize_intrinsics(pred['K'].detach().float(), pred_hw, (target_h, target_w))
+        losses, errors, behind, counts = [], [], [], []
+        valid = valid & tracks['query_valid']
+        for bi in range(len(valid)):
+            for si in observed[bi].nonzero().flatten():
+                ids = (valid[bi] & (endpoint[bi] == si)).nonzero().flatten()
+                ti = (timeline[bi] == pred['time_idx'][bi, si]).nonzero().flatten()
+                if not len(ids) or not len(ti):
+                    continue
+                ids = ids[tracks['source_time_idx'][bi, ids] != timeline[bi, ti[0]]]
+                if not len(ids):
+                    continue
+                on_timeline = tracks['source_time_idx'][bi, ids, None] == timeline[bi]
+                start = on_timeline.long().argmax(-1)
+                motion = tracks['displacement'][bi, ids, ti[0]].float()
+                # An endpoint-only decode still contains the source anchor:
+                # world trajectory(t) = source anchor + displacement(t).
+                anchor = torch.where(on_timeline.any(-1, keepdim=True),
+                                     tracks['trajectory'][bi, ids, start].float(),
+                                     tracks['trajectory'][bi, ids, ti[0]].float() - motion.detach())
+                source_cameras = cameras[bi, source[bi, ids]]
+                depth = ((anchor - source_cameras[:, :3, 3]) * source_cameras[:, :3, 2]).sum(-1)
+                points = anchor + motion
+                labels = uv[bi, ids]
+                if not all(torch.isfinite(x).all() for x in (points, labels, depth)) or (depth <= 0).any():
+                    raise FloatingPointError('invalid projection inputs on a measured image track')
+                loss, error, negative = _robust_projection(
+                    points, labels, depth, intrinsics[bi, si], cameras[bi, si], canvas, options)
+                losses.append(loss)
+                errors.append(error)
+                behind.append(negative)
+                counts.append(len(ids))
+        if not counts:
+            return {}, zero
+        loss = torch.stack(losses).mean()
+        return dict(image_track_loss=loss, image_track_epe_px=torch.stack(errors).mean(),
+                    image_track_behind_fraction=torch.stack(behind).mean(),
+                    image_track_pixels=zero.new_tensor(sum(counts))), loss * options.image_track_weight
 
 
 def _certified_stereo_losses(pred, target, sampled, queries, query_valid, camera_known, canvas, zero, options):

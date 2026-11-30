@@ -115,7 +115,8 @@ def _data_summary(path):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gradient-accumulation", type=int, default=1)
+    parser.add_argument("--gradient-accumulation", type=int,
+                        help="Microbatches per update (fresh default 1, resume inherits the checkpoint)")
     parser.add_argument("--python", default=sys.executable, help="Python executable of the training environment")
     parser.add_argument("--gpus", type=_gpu_indices, default=(4, 5), help="nvidia-smi physical GPU indices; default 4,5")
     parser.add_argument("--data-config", default=str(Path(__file__).with_name("configs") / "kubric_multicam_native.yaml"))
@@ -127,7 +128,7 @@ def build_parser():
                         help="Explicitly migrate a changed native mixture and restart its balanced data stream")
     parser.add_argument("--preset", choices=("giant", "tiny"), default="giant")
     parser.add_argument("--steps", type=int, default=20000)
-    parser.add_argument("--batch-size", type=int, default=1, help="Batch size per GPU; default global batch size is 2")
+    parser.add_argument("--batch-size", type=int, help="Batch size per GPU (fresh default 1, resume inherits the checkpoint)")
     parser.add_argument("--source-count", type=int,
                         help="Decoded sources per clip; fresh default 2, resume uses the saved count; 0 decodes all")
     parser.add_argument("--max-source-time-pairs", type=int,
@@ -162,7 +163,10 @@ def build_parser():
                         help="Attention query chunk size; larger chunks trade memory for fewer launches")
     attention.add_argument("--no-query-chunking", action="store_true",
                            help="Disable attention and visibility query splitting, including resume")
-    parser.add_argument("--amp-dtype", choices=("bfloat16", "float16"), default="bfloat16")
+    parser.add_argument("--amp", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable mixed precision (fresh default on; resume inherits the checkpoint)")
+    parser.add_argument("--amp-dtype", choices=("auto", "bfloat16", "float16"),
+                        help="Dtype with AMP (fresh default bfloat16; resume inherits the checkpoint)")
     add_experiment_options(parser)
     parser.add_argument("--prefer-motion-sources", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--no-checkpointing", action="store_true")
@@ -196,10 +200,18 @@ def _command(args, python, data_config, weights, output):
                "--tee", "3", "--module", "multicamera4rc.train",
                "--data-config", str(data_config), "--output", str(output),
                weight_flag, str(weights),
-               "--preset", args.preset, "--device", "cuda", "--amp", "--amp-dtype", args.amp_dtype]
+               "--preset", args.preset, "--device", "cuda"]
+    if args.amp is False:
+        command.append("--no-amp")
+    elif args.amp is True or args.amp_dtype is not None or not args.resume:
+        command.append("--amp")
+        if args.amp_dtype is not None or not args.resume:
+            command.extend(("--amp-dtype", args.amp_dtype or "bfloat16"))
     for name in ("steps", "batch_size", "gradient_accumulation", "workers", "save_every", "lr",
                  "backbone_lr", "refinement_lr", "weight_decay", "clip_grad", "seed", "cpu_threads"):
-        command.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
+        value = getattr(args, name)
+        if value is not None:
+            command.extend(["--" + name.replace("_", "-"), str(value)])
     for name in ("no_checkpointing", "partial_pretrained", "reset_data_cursor", "migrate_data_config", "override_lr", "prefer_motion_sources", "reset_time_projections"):
         if getattr(args, name):
             command.append("--" + name.replace("_", "-"))
@@ -233,7 +245,13 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     validate_experiment_options(parser, args)
-    if (min(args.steps, args.batch_size, args.save_every, args.cpu_threads, args.gradient_accumulation) <= 0
+    if not args.resume:
+        if args.batch_size is None:
+            args.batch_size = 1
+        if args.gradient_accumulation is None:
+            args.gradient_accumulation = 1
+    if (min(args.steps, args.save_every, args.cpu_threads) <= 0
+            or any(v is not None and v <= 0 for v in (args.batch_size, args.gradient_accumulation))
             or args.workers < 0 or any(v is not None and v < 0 for v in (args.source_count, args.max_source_time_pairs))):
         parser.error("steps, batch size, save interval and threads must be positive; source count/workers nonnegative")
     if not all(math.isfinite(value) and value > 0 for value in (args.lr, args.backbone_lr, args.refinement_lr, args.clip_grad)):
@@ -282,12 +300,15 @@ def main(argv=None):
     environment = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID",
                    "CUDA_VISIBLE_DEVICES": ",".join(gpu.uuid for gpu in selected),
                    "OMP_NUM_THREADS": str(args.cpu_threads)}
+    global_batch = args.batch_size * len(args.gpus) if args.batch_size is not None else None
+    effective_batch = (global_batch * args.gradient_accumulation
+                       if global_batch is not None and args.gradient_accumulation is not None else None)
     report = {"dry_run": args.dry_run, "physical_gpu_indices": list(args.gpus),
               "local_rank_to_physical_gpu": {str(rank): gpu.index for rank, gpu in enumerate(selected)},
               "gpus": [asdict(gpu) for gpu in selected],
               "existing_compute_processes": [asdict(process) for process in active],
-              "global_batch_size": args.batch_size * len(args.gpus),
-              "effective_batch_size": args.batch_size * len(args.gpus) * args.gradient_accumulation,
+              "global_batch_size": global_batch,
+              "effective_batch_size": effective_batch,
               "data": data,
               "resource_policy": {"allow_shared": args.allow_shared, "wait_free_seconds": args.wait_free,
                                   "wait_until_free": args.wait_until_free},

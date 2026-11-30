@@ -19,7 +19,8 @@ from torch.utils.data import Dataset
 from .registry import create_adapter
 from .adapters.base import InvalidClipError
 
-_VARIABLE_CAMERAS = ("kubric_multicam", "mv_kubric", "panoptic", "panoptic_kinoptic", "kinoptic_human", "egoexo4d_calibrated", "syn4d")
+_VARIABLE_CAMERAS = ("kubric_multicam", "mv_kubric", "panoptic", "panoptic_kinoptic", "panoptic_tracks",
+                     "kinoptic_human", "egoexo4d_calibrated", "syn4d")
 _NATIVE_MULTICAMERA = (*_VARIABLE_CAMERAS, "egoexo4d")
 _CAMERA_KINDS = ("camera_only", "camera_joint_motion", "camera_tracks")
 
@@ -142,15 +143,19 @@ class MultiCameraAdapterDataset(Dataset):
             source = dict(source)
             if self.photometric_augmentation is not None and source.get('split', 'train') not in ('train', 'training'):
                 raise ValueError('photometric augmentation is restricted to explicit training splits')
-            allowed = {"adapter", "root", "split", "cameras", "num_times", "weight", "strides", "sequences", "options", "name", "dense_kind", "manifest", "view_mode", "layouts"}
+            allowed = {"adapter", "root", "split", "cameras", "num_times", "weight", "strides", "sequences",
+                       "options", "name", "dense_kind", "manifest", "view_mode", "layouts", "max_image_tracks"}
             if set(source)-allowed:
                 raise ValueError(f"unknown source fields: {sorted(set(source)-allowed)}")
             name = str(source["adapter"]).lower()
+            image_tracks = source.get("max_image_tracks", 0)
+            if type(image_tracks) is not int or image_tracks < 0:
+                raise ValueError("max_image_tracks must be a nonnegative integer")
             partial = {"mugen_h5", "pointodyssey_geometry", "pointodyssey_tracks", "dynamic_replica", "vkitti2", "vkitti2_stereo", "tartanair_v1_zip", "tartanair_v1_stereo", "tartanair_v2_zip", "hypersim_zip", "panoptic_kinoptic"}
-            if supervision == "dense" and name not in partial | {"kubric_multicam", "mv_kubric", "panoptic", "egoexo4d_calibrated", "stereo4d", "kinoptic_human", "syn4d"}:
+            if supervision == "dense" and name not in partial | {"kubric_multicam", "mv_kubric", "panoptic", "egoexo4d_calibrated", "stereo4d", "kinoptic_human", "syn4d", "panoptic_tracks"}:
                 raise ValueError(f"{name}: dense GT requires native per-pixel labels; sparse tracks cannot be densified")
             native_kind = {"dynamic_replica": "replica_flow", "vkitti2": "vkitti_scene_flow", "vkitti2_stereo": "vkitti_scene_flow", "pointodyssey_tracks": "pointodyssey_tracks", "kubric_multicam": "kubric", "mv_kubric": "kubric", "panoptic": "camera_only", "syn4d": "syn4d"}.get(name, "geometry")
-            if name == "egoexo4d_calibrated":
+            if name in ("egoexo4d_calibrated", "panoptic_tracks"):
                 native_kind = "camera_only"
             if name == "kinoptic_human":
                 native_kind = "kinoptic_human"
@@ -278,6 +283,10 @@ class MultiCameraAdapterDataset(Dataset):
                     options.setdefault("load_tracking", False)
             elif name in ("panoptic", "panoptic_kinoptic"):
                 options.setdefault("min_cameras", minimum_cameras)
+            elif name == "panoptic_tracks":
+                if (supervision != "dense" or kind != "camera_only" or not image_tracks
+                        or strides != (1,) or len(layouts) > 1):
+                    raise ValueError("Panoptic RGB packs require one fixed camera-only layout and opt-in image tracks")
             elif cameras != 1 and not static_views:
                 raise ValueError(f"{name} returns one camera stream; use kubric_multicam/egoexo4d for native multi-camera clips")
             if name == "dynamic_replica":
@@ -357,7 +366,7 @@ class MultiCameraAdapterDataset(Dataset):
             self.sources.append(dict(name=name, adapter=adapter, cameras=cameras, num_times=source_times,
                                      strides=strides, pool=pool, frame_pool=frame_pool, dense_kind=kind,
                                      display_name=source.get("name", name), view_mode=view_mode,
-                                     camera_choices=counts, layouts=layouts,
+                                     camera_choices=counts, layouts=layouts, max_image_tracks=image_tracks,
                                      minimum_times=minimum_layout_times))
             self.weights.append(weight)
             coverage_start = len(self.coverage_entries)
@@ -558,6 +567,8 @@ class MultiCameraAdapterDataset(Dataset):
                 # The sampler knows them; retain gaps rather than arange(T).
                 clip.metadata.setdefault("frame_indices", times)
             kind = source["dense_kind"]
+            image_track_limit = source["max_image_tracks"]
+            image_pairs = [] if image_track_limit else None
             sample = prepare_clip(clip, image_size=self.image_size,
                                   num_queries=self.num_queries, seed=sample_seed,
                                   include_visibility=self.include_visibility and kind not in ("camera_joint_motion", "camera_tracks"),
@@ -596,7 +607,14 @@ class MultiCameraAdapterDataset(Dataset):
                 else:
                     from .partial_dense import attach_partial_dense_recipe
                     attach_partial_dense_recipe(clip, sample, kind=source["dense_kind"],
-                                                image_mode=self.image_mode, adapter=source["adapter"])
+                                                image_mode=self.image_mode, adapter=source["adapter"],
+                                                image_tracks=image_pairs, image_track_limit=image_track_limit)
+            if image_track_limit:
+                from .image_tracks import attach_image_tracks, sparse_clip_endpoints
+
+                image_pairs.extend(sparse_clip_endpoints(clip, image_track_limit,
+                                                         native=kind == "pointodyssey_tracks"))
+                attach_image_tracks(clip, sample, image_pairs, image_track_limit, self.image_size, self.image_mode)
             if self.augmentation is not None:
                 from .augmentation import augment_sample
                 slots = np.flatnonzero(np.asarray(clip.metadata.get("valid_slot", [True]*len(clip.images))))
@@ -615,6 +633,8 @@ class MultiCameraAdapterDataset(Dataset):
                 sample = photometric_sample(sample, self.photometric_augmentation, sample_seed, content_hw)
             if kind == "camera_joint_motion" and not sample["targets"]["sparse_query_valid"].any():
                 raise InvalidClipError("prepared crop contains no supervised EgoPose query")
+            if source["name"] == "panoptic_tracks" and not sample["targets"]["image_track_valid"].any():
+                raise InvalidClipError("prepared Panoptic RGB window contains no usable image tracks")
             if len(sample["query_time_idx"]) != num_times:
                 raise ValueError("adapter changed the requested number of unique target times")
             if sample["camera_id"].unique().numel() != requested_cameras:
@@ -704,8 +724,10 @@ def collate_adapter_samples(batch):
     output["principal_canvas"] = torch.stack(canvases)
     output["query_time_idx"] = torch.stack([x["query_time_idx"] for x in batch])
     keys = set(batch[0]["targets"])
-    if any(set(x["targets"]) != keys for x in batch):
+    image_fields = {k for sample in batch for k in sample["targets"] if k.startswith("image_track_")}
+    if any(set(x["targets"]) - image_fields != keys - image_fields for x in batch):
         raise ValueError("native target fields differ; use one include_visibility setting")
+    keys |= image_fields
     output["targets"] = {}
     observation_fields = {"depth", "depth_valid", "K", "c2w", "camera_valid", "camera_translation_valid"}
     observation_fields.update({"dense_segmentation", "dense_pair_delta", "dense_pair_valid", "dense_pair_time"})
@@ -715,6 +737,13 @@ def collate_adapter_samples(batch):
                          "sparse_stereo_uv", "sparse_stereo_uv_valid"}
     for key in sorted(keys):
         values = []
+        if key in image_fields:
+            example = next(x["targets"][key] for x in batch if key in x["targets"])
+            size = max(x["targets"][key].shape[0] for x in batch if key in x["targets"])
+            output["targets"][key] = torch.stack([
+                _pad_axis(x["targets"].get(key, example[:0]), size, 0) for x in batch
+            ])
+            continue
         for sample in batch:
             value = sample["targets"][key]
             if key in observation_fields:

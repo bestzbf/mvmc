@@ -288,6 +288,15 @@ def crop_sample(sample, boxes):
                 rgb_valid[:,:,ci] &= inside
                 rgb_uv[:,:,ci] = torch.where(rgb_valid[:,:,ci,None], xy, 0)
             target.update(sparse_stereo_uv=rgb_uv,sparse_stereo_uv_valid=rgb_valid)
+    if 'image_track_queries' in target:
+        queries = target['image_track_queries'].clone()
+        queries[:, 1:] -= boxes[queries[:, 0].long()][:, [1, 0]].to(queries)
+        uv = target['image_track_uv'] - boxes[target['image_track_obs']][:, [1, 0]].to(queries)
+        canvas = uv.new_tensor((w - 1, h - 1))
+        source_inside = ((queries[:, 1:] >= 0) & (queries[:, 1:] <= canvas)).all(-1)
+        target_inside = ((uv >= 0) & (uv <= canvas)).all(-1)
+        valid = target['image_track_valid'] & source_inside & target_inside
+        target.update(image_track_queries=queries, image_track_uv=uv, image_track_valid=valid)
     out['targets']=target
     out['augmentation']=dict(kind='integer_camera_roi_v1',applied=True,boxes=boxes.tolist(),
                              source_hw=[height,width],content_hw=[h,w],output_hw=[hp,wp])

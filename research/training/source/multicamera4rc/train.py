@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 import fcntl
 import inspect
+from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -96,6 +97,13 @@ def _sources(batch, count, max_source_time_pairs=0, prefer_motion=False, prefer_
             known = batch["targets"]["dense_motion_source_valid"][index].bool()
             labels = torch.cat((labels, (known & valid[index]).nonzero().flatten())).unique()
             prioritized = True
+        if "image_track_valid" in batch["targets"]:
+            track_valid = batch["targets"]["image_track_valid"][index]
+            if track_valid.any():
+                track_sources = batch["targets"]["image_track_queries"][index, track_valid, 0].long().unique()
+                track_sources = track_sources[valid[index, track_sources]]
+                labels = torch.cat((labels, track_sources)).unique()
+                prioritized = True
         if prioritized:
             labels = labels[torch.randperm(len(labels), device=labels.device)]
             rest = candidates[~torch.isin(candidates, labels)]
@@ -127,16 +135,18 @@ def _sources(batch, count, max_source_time_pairs=0, prefer_motion=False, prefer_
 
 
 class _CursorBatchSampler(BatchSampler):
-    """Skip sampler indices before dataset reads, preserving the epoch order."""
+    """Limit dataset reads to the requested slice of the epoch."""
     start_batch = 0
+    stop_batch = None
 
     def __iter__(self):
-        for index, batch in enumerate(super().__iter__()):
-            if index >= self.start_batch:
-                yield batch
+        return islice(super().__iter__(), self.start_batch, self.stop_batch)
 
     def __len__(self):
-        return max(0, super().__len__()-self.start_batch)
+        end = super().__len__()
+        if self.stop_batch is not None:
+            end = min(end, self.stop_batch)
+        return max(0, end - self.start_batch)
 
 
 def _resume_data_cursor(state, step, dataset_size, world_size, batch_size, *, reset=False, sampler_kind=None):
@@ -156,21 +166,26 @@ def _resume_data_cursor(state, step, dataset_size, world_size, batch_size, *, re
         raise ValueError("dataset size changed; use --reset-data-cursor for a new data configuration")
     old_samples = (dataset_size + old_world - 1) // old_world
     old_batches = (old_samples + old_batch - 1) // old_batch
-    epoch = int(state.get("data_epoch", step // old_batches))
-    cursor = int(state.get("batches_consumed", step % old_batches))
+    old_accumulation = int(state.get("gradient_accumulation", 1))
+    if old_accumulation < 1:
+        raise ValueError("checkpoint has an invalid gradient accumulation")
+    inferred_epoch, inferred_cursor = divmod(step * old_accumulation, old_batches)
+    epoch = int(state.get("data_epoch", inferred_epoch))
+    cursor = int(state.get("batches_consumed", inferred_cursor))
     if epoch < 0 or not 0 <= cursor <= old_batches:
         raise ValueError("checkpoint has an invalid training data cursor")
     if cursor == old_batches:
         return epoch + 1, 0
-    if (old_world, old_batch) == (world_size, batch_size):
-        return epoch, cursor
-    if old_world == 1 or world_size == 1:
-        # Accumulation uses the exact DistributedSampler permutation with
-        # num_replicas=1. Legacy RandomSampler checkpoints still need a reset.
-        before=state.get('sampler_kind','distributed_v1' if old_world>1 else 'random_v1')
-        after=sampler_kind or ('distributed_v1' if world_size>1 else 'random_v1')
-        if before!='distributed_v1' or after!='distributed_v1':
-            raise ValueError("single/distributed sampler migration requires --reset-data-cursor")
+    if cursor == 0:
+        return epoch, 0
+    # A mid-epoch cursor counts samples in one particular permutation. Batch
+    # size can change on that permutation if the consumed prefix still aligns.
+    before = state.get("sampler_kind", "distributed_v1" if old_world > 1 or old_accumulation > 1 else "random_v1")
+    after = sampler_kind
+    if after is None:
+        after = before if old_world == world_size else ("distributed_v1" if world_size > 1 else "random_v1")
+    if before != after:
+        raise ValueError("sampler order changed mid-epoch; use --reset-data-cursor")
     consumed = cursor * old_world * old_batch
     new_global_batch = world_size * batch_size
     if consumed % new_global_batch:
@@ -221,13 +236,17 @@ class _TrainingStep(nn.Module):
             # time. This asserts the contract; GT never decides model grouping.
             check_constant_intrinsics(targets['K'], camera_id,
                 observation_valid & targets.get('camera_valid', observation_valid).bool())
+        reprojection = getattr(self.criterion, 'reprojection_options', None)
+        image_tracks = (reprojection is not None and reprojection.image_track_weight
+                        and 'image_track_valid' in targets and targets['image_track_valid'].any())
         geometry_only = self.force_geometry_only or (
                          "displacement_valid" in targets and not targets["displacement_valid"].any()
                          and not targets.get("sparse_displacement_valid", torch.zeros((), device=images.device)).any()
                          and not targets.get("sparse_trajectory_valid", torch.zeros((), device=images.device)).any()
                          and not targets.get("joint_motion_valid", torch.zeros((), device=images.device)).any()
                          and not targets.get("pseudo_motion_valid", torch.zeros((), device=images.device)).any()
-                         and not need_visibility and not targets.get("static_mask", torch.zeros((), device=images.device)).any())
+                         and not image_tracks and not need_visibility
+                         and not targets.get("static_mask", torch.zeros((), device=images.device)).any())
         if geometry_only:
             # A geometry-only sample has no temporal labels. Train geometry
             # on every observation and source base point; avoid an expensive
@@ -243,7 +262,7 @@ class _TrainingStep(nn.Module):
                 # Retain the calibrated source-time base points for geometry.
                 targets = {key: value for key, value in targets.items()
                            if key not in ("visibility", "visibility_valid", "static_mask")
-                           and (not key.startswith(("sparse_", "joint_motion_", "pseudo_motion_"))
+                           and (not key.startswith(("sparse_", "joint_motion_", "pseudo_motion_", "image_track_"))
                                 or key == "sparse_trajectory_is_pseudo")}
                 if "trajectory" in targets:
                     valid = targets.get("trajectory_valid")
@@ -369,10 +388,10 @@ def main(argv=None):
     parser.add_argument("--partial-pretrained", action="store_true", help="Report, rather than reject, missing original modules")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--steps", type=int, default=1000)
-    parser.add_argument("--batch-size", type=int, default=1,
-                        help="Local batch size per process; torchrun multiplies it by WORLD_SIZE")
-    parser.add_argument("--gradient-accumulation", type=int, default=1,
-                        help="Microbatches per rank per Adam update; preserves optimizer-step LR scheduling")
+    parser.add_argument("--batch-size", type=int,
+                        help="Local batch size per process (fresh default 1, resume inherits the checkpoint)")
+    parser.add_argument("--gradient-accumulation", type=int,
+                        help="Microbatches per rank per Adam update (fresh default 1, resume inherits the checkpoint)")
     parser.add_argument("--source-count", type=int, help="0 decodes all sources; resume inherits the saved count")
     parser.add_argument("--max-source-time-pairs", type=int,
                         help="Limit the decoded Q*T; 0 disables. Resume inherits the saved budget")
@@ -408,9 +427,10 @@ def main(argv=None):
     parser.add_argument("--clip-grad", type=float, default=1.0)
     parser.add_argument("--save-every", type=int, default=100)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--amp", action="store_true")
-    parser.add_argument("--amp-dtype", choices=("auto", "bfloat16", "float16"), default="auto",
-                        help="Dtype with --amp: auto prefers CUDA BF16 and uses CPU BF16")
+    parser.add_argument("--amp", action=argparse.BooleanOptionalAction,
+                        help="Enable or disable mixed precision (resume inherits the checkpoint)")
+    parser.add_argument("--amp-dtype", choices=("auto", "bfloat16", "float16"),
+                        help="Dtype with AMP (fresh default auto; resume inherits the checkpoint)")
     add_experiment_options(parser)
     parser.add_argument("--no-checkpointing", action="store_true")
     parser.add_argument("--decoder-memory", choices=("all_observations", "target_time"),
@@ -430,7 +450,8 @@ def main(argv=None):
     attention.add_argument("--no-query-chunking", action="store_true",
                            help="Compute whole attention queries and visibility pixels without splitting")
     args = parser.parse_args(argv)
-    if (min(args.steps, args.batch_size, args.save_every, args.cpu_threads, args.gradient_accumulation) <= 0
+    if (min(args.steps, args.save_every, args.cpu_threads) <= 0
+            or any(v is not None and v <= 0 for v in (args.batch_size, args.gradient_accumulation))
             or args.workers < 0 or any(v is not None and v < 0 for v in (args.source_count, args.max_source_time_pairs))):
         parser.error("steps, batch size, save interval and threads must be positive; source count/workers nonnegative")
     if not all(math.isfinite(x) and x > 0 for x in (args.lr, args.backbone_lr, args.refinement_lr, args.clip_grad)):
@@ -492,6 +513,12 @@ def _train(args, context, resume):
             or initialization.get("architecture") not in (None, "multicamera4rc")):
         raise ValueError("--initialize-native requires MultiCamera4RC weights")
     training_state = resume.get("training_state", {}) if resume is not None else {}
+    if args.batch_size is None:
+        args.batch_size = training_state.get("batch_size", 1)
+    if args.gradient_accumulation is None:
+        args.gradient_accumulation = training_state.get("gradient_accumulation", 1)
+    if min(args.batch_size, args.gradient_accumulation) <= 0:
+        raise ValueError("batch size and gradient accumulation must be positive")
     training_stage = restore_training_stage(args, training_state.get("training_stage"))
     if args.source_count is None:
         args.source_count = training_state.get("source_count", 2)
@@ -756,8 +783,13 @@ def _train(args, context, resume):
                           "optimizer_migration": optimizer_migration,
                           "geometry_lr_options": geometry_options,
                           "data_migration": data_migration}), flush=True)
-    amp = args.amp and device.type in ("cuda", "cpu")
-    amp_dtype = resolve_amp_dtype(device, args.amp_dtype) if amp else torch.float32
+    saved_amp_dtype = training_state.get("amp_dtype")
+    if saved_amp_dtype not in ("bfloat16", "float16"):
+        saved_amp_dtype = None
+    enable_amp = args.amp if args.amp is not None else saved_amp_dtype is not None
+    amp = enable_amp and device.type in ("cuda", "cpu")
+    requested_amp_dtype = args.amp_dtype or saved_amp_dtype or "auto"
+    amp_dtype = resolve_amp_dtype(device, requested_amp_dtype) if amp else torch.float32
     scaler = torch.amp.GradScaler("cuda", enabled=amp and device.type == "cuda" and amp_dtype == torch.float16)
     if resume is not None and scaler.is_enabled() and resume.get("grad_scaler"):
         scaler.load_state_dict(resume["grad_scaler"])
@@ -862,13 +894,13 @@ def _train(args, context, resume):
             sampler.set_epoch(data_epoch)
         loader_generator.manual_seed(training_seed + data_epoch)
         batch_sampler.start_batch = batches_consumed
+        remaining_microbatches = (args.steps - step) * args.gradient_accumulation - len(micro_metrics)
+        batch_sampler.stop_batch = min(batches_per_epoch, batches_consumed + remaining_microbatches)
         if balance:
             sampler.start_batch = batches_consumed
         from .performance import StepTimer
         timer = StepTimer(device, args.profile_step_timing)
         for batch_index, batch in enumerate(loader, start=batches_consumed):
-            if step >= args.steps:
-                break
             context.synchronize_data_ready()
             timer.mark('data_wait')
             for key, value in list(batch.items()):
@@ -962,7 +994,8 @@ def _train(args, context, resume):
                           "native_velocity_epe_normalized", "camera_rotation_degrees",
                           "excluded_background_pixels", "excluded_background_fraction")
             local_metrics = {k: v.detach() for k, v in metrics.items()
-                             if k in local_keys or k.startswith(("intrinsics_", "cross_camera_3d", "query_pair_", "joint_", "kinoptic_"))
+                             if k in local_keys or k.startswith(("intrinsics_", "cross_camera_3d", "query_pair_", "image_track_",
+                                                                  "joint_", "kinoptic_"))
                              or k in ("camera_log_focal", "camera_principal_normalized")}
             # Keep diagnostics strict JSON even when an optional metric
             # overflows. The forward check above still rejects nonfinite loss.

@@ -156,6 +156,9 @@ class EgoExo4DCalibratedAdapter(EgoExo4DAdapter):
                           supervision_kind="camera_joint_motion" if self.joint_motion else "camera_only",
                           has_temporal_supervision=self.joint_motion),
         )
+        if self.joint_motion:
+            clip.metadata.update(image_track_pixels=tracks["manual_uv"],
+                                 image_track_visible=tracks["observed"])
         if self.include_aria:
             from .egoexo4d_aria import append_aria
             append_aria(self, record, times, clip)
@@ -262,6 +265,7 @@ def _manual_joint_tracks(annotation, pose, times, cameras, K, E, height, width, 
     points = np.zeros((2, len(_EGOPOSE_JOINT_NAMES), 3), dtype=np.float64)
     valid_xyz = np.zeros(points.shape[:-1], dtype=bool)
     uv = np.zeros((len(cameras), 2, len(_EGOPOSE_JOINT_NAMES), 2), dtype=np.float64)
+    manual_uv = np.zeros_like(uv)
     observed = np.zeros(uv.shape[:-1], dtype=bool)
     for t, (person,) in enumerate(people):
         ann3d, ann2d = person.get("annotation3D") or {}, person.get("annotation2D") or {}
@@ -299,6 +303,7 @@ def _manual_joint_tracks(annotation, pose, times, cameras, K, E, height, width, 
                 if (0 <= pixel[0] <= width-1 and 0 <= pixel[1] <= height-1
                         and np.linalg.norm(pixel - ref) <= 4.0):
                     uv[c, t, j], observed[c, t, j] = pixel, True
+                    manual_uv[c, t, j] = ref
             if holdout_max_reprojection_px is not None and (
                     observed[:, t, j].sum() < 3 or not _manual_views_pass_holdout(
                         manual_pixels, K, E, holdout_max_reprojection_px)):
@@ -312,6 +317,7 @@ def _manual_joint_tracks(annotation, pose, times, cameras, K, E, height, width, 
     return dict(
         world=np.tile(points[:, keep], (len(cameras), 1, 1)).astype(np.float32),
         uv=uv[:, :, keep].reshape(-1, n, 2).astype(np.float32),
+        manual_uv=manual_uv[:, :, keep].reshape(-1, n, 2).astype(np.float32),
         valid=np.ones((len(cameras)*2, n), dtype=bool),
         observed=observed[:, :, keep].reshape(-1, n),
     )

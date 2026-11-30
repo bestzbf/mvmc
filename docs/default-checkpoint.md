@@ -32,6 +32,6 @@ CUDA 入口自动选择混合精度，并规避部分 PyTorch 与 cuDNN 组合�
 python scripts/run_default_inference.py --device cpu --output outputs/default_demo_cpu
 ```
 
-推理目录会生成 `inference.json` 和 `clip_000000.pt`。CPU 推理加载完整 giant 权重，请预留足够的内存。用自己的图像时，准备同分辨率、共用帧号的 RGB 序列并替换 `--manifest`。保存的 K/V 与时间原点为 `target_time` 和 `clip_start`。 [RGB 清单格式](inference.md#图像与-manifest)
+推理目录会生成 `inference.json` 和 `clip_000000.pt`。所有片段保存后，`inference.json` 的 `stage` 为 `complete`，`prediction_files` 列出本次输出。重跑时请用 `--output` 指定新的目录。CPU 推理加载完整 giant 权重，请预留足够的内存。用自己的图像时，准备同分辨率、共用帧号的 RGB 序列并替换 `--manifest`。保存的 K/V 与时间原点为 `target_time` 和 `clip_start`。 [RGB 清单格式](inference.md#图像与-manifest)
 
 文件约 6.11 GB（FP32）；SHA-256 是 `2d76af9a0ded8b90f93954d1c730bd85a874e8d99bcae43149b7d2088cd4c5ea`。导出保留全部 **1148 个张量**，不包含训练状态。默认版本按 DexYCB 10、Panoptic 6、MV-Kubric 30 共 46 个完整评估场景选择；三组等权 APD **87.58%**、EPE **14.14 cm**。这不代表同一权重在每个单项均最优。

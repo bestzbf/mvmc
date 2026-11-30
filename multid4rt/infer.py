@@ -4,6 +4,7 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
@@ -33,7 +34,8 @@ def main(argv=None):
     parser.add_argument("--preset", choices=("giant", "tiny"), default="giant",
                         help="Architecture fallback for original checkpoints without config")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--source-obs", type=int, nargs="+", help="Default: every source observation")
+    parser.add_argument("--source-obs", type=int, nargs="+",
+                        help="Override each clip's source_obs_idx (defaults to every observation)")
     parser.add_argument("--query-times", type=int, nargs="+", help="Shared frame labels, not flattened observation slots")
     parser.add_argument("--image-size", type=int, nargs=2, metavar=("H", "W"),
                         help="Resize input only, for inference; both dimensions must be multiples of 14")
@@ -52,6 +54,11 @@ def main(argv=None):
         parser.error("cpu-threads must be positive")
     if args.max_clips is not None and args.max_clips <= 0:
         parser.error("max-clips must be positive")
+    output = Path(args.output)
+    index_path = output / "inference.json"
+    occupied_message = f"prediction directory already contains a run: {output}; choose a fresh --output"
+    if index_path.exists() or any(path.stem[5:].isdigit() for path in output.glob("clip_*.pt")):
+        parser.error(occupied_message)
     torch.set_num_threads(args.cpu_threads)
     device = torch.device(args.device)
     # Native checkpoints select their saved architecture; original 4RC uses giant.
@@ -69,29 +76,45 @@ def main(argv=None):
     dtype = resolve_amp_dtype(device, args.amp_dtype) if args.amp else torch.float32
     del checkpoint
     observations = ObservationManifest(args.manifest, image_size=args.image_size)
-    output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
-    (output/"inference.json").write_text(json.dumps({
+    report = {
+        "stage": "running", "prediction_files": [], "manifest": str(observations.path),
         "checkpoint": str(Path(args.checkpoint).resolve()), "model_config": cfg.to_dict(),
         "amp": args.amp, "amp_dtype": str(dtype), "device": str(device),
-    }, indent=2)+"\n")
-    with torch.inference_mode():
+    }
+    try:
+        with index_path.open("x") as index_file:
+            index_file.write(json.dumps(report, indent=2) + "\n")
+    except FileExistsError:
+        parser.error(occupied_message)
+    with TemporaryDirectory(prefix=".inference-", dir=output) as staging, torch.inference_mode():
+        staging = Path(staging)
         count = min(len(observations), args.max_clips) if args.max_clips is not None else len(observations)
         for index in range(count):
             batch = collate_observations([observations[index]])
             query = args.query_times if args.query_times is not None else batch["query_time_idx"]
+            sources = args.source_obs
+            if sources is None:
+                sources = observations.records[index].get("source_obs_idx")
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=args.amp):
                 prediction = model(batch["images"].to(device), batch["camera_id"].to(device),
-                                   batch["time_idx"].to(device), query, args.source_obs,
+                                   batch["time_idx"].to(device), query, sources,
                                    observation_valid=batch["observation_valid"].to(device),
                                    return_visibility=not args.no_visibility)
             # Fixed numeric file names do not interpret user clip IDs as paths.
             path = output/f"clip_{index:06d}.pt"
             payload = _cpu_payload(prediction)
             payload["clip_id"] = batch["clip_id"][0]
-            torch.save(payload, path)
+            temporary = staging / path.name
+            torch.save(payload, temporary)
+            temporary.replace(path)
+            report["prediction_files"].append(path.name)
             print(json.dumps({"clip": payload["clip_id"], "output": str(path),
                               "trajectory": list(prediction["trajectory"].shape)}))
+        report["stage"] = "complete"
+        temporary = staging / index_path.name
+        temporary.write_text(json.dumps(report, indent=2) + "\n")
+        temporary.replace(index_path)
     return output
 
 
